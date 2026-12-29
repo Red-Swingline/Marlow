@@ -10,5 +10,6 @@ path = "src/main.rs"
 
 [dependencies]
 aac = { path = "../aac" }
+mp3 = { path = "../mp3" }
 marlow-core = { path = "../core" }
 sdl2 = "0.39"

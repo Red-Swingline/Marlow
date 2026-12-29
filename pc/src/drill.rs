@@ -6,8 +6,10 @@ use marlow_core::{engine::*, ui::*, Host};
 use std::sync::atomic::Ordering::Relaxed;
 
 pub fn drill(host: &Pc) {
-    let mut names: Vec<_> = host.list().into_iter().filter(|n| n.ends_with(".m4b")).collect();
+    let mut names: Vec<_> = host.list().into_iter().filter(|n| n.ends_with(".m4b") || n.ends_with(".mp3")).collect();
     names.sort();
+    let lib = Shared::new();
+    librarian(&lib, host); // makes the index some MP3s need
     for name in names {
         let s = Shared::new();
         let mut d: Deck<Pc> = Deck::default();

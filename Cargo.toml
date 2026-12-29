@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["aac", "core", "pc", "ffi"]
+members = ["aac", "mp3", "core", "pc", "ffi"]
 # ffi has its own panic handler, so it is only built for the Switch target.
-default-members = ["aac", "core", "pc"]
+default-members = ["aac", "mp3", "core", "pc"]
 
 [profile.dev]
 opt-level = 2

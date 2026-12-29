@@ -1,6 +1,7 @@
 //! Turns a book into 48 kHz stereo, starting anywhere.
 use crate::{
-    m4b::{Book, Cursor, FRAME},
+    m4b::{Book, Cursor},
+    mpeg::{Ahead, Step},
     Source,
 };
 use alloc::{vec, vec::Vec};
@@ -9,15 +10,22 @@ pub const RATE: u32 = 48_000;
 /// Read this much of the file at a time; about 16 seconds of sound.
 const AHEAD: usize = 256 << 10;
 
+enum Decoder {
+    Aac(aac::Decoder),
+    Mp3(::mp3::Decoder),
+}
+/// A jump starts this many packets early. AAC overlaps the one before; an MP3
+/// frame may also keep part of its sound in the frames before it: up to 26 of
+/// them when they are tiny.
+const EARLY: [usize; 2] = [1, 32];
+
 pub struct Player<S> {
     pub book: Book,
     src: S,
-    dec: aac::Decoder,
+    dec: Decoder,
+    early: usize,
     next: Cursor,
-    ahead: Vec<u8>,
-    ahead_at: u64,
-    ahead_len: usize,
-    packet: Vec<u8>,
+    ahead: Ahead,
     /// Decoded sound: the last 3 samples of the packet before, then this one.
     left: Vec<f32>,
     right: Vec<f32>,
@@ -33,18 +41,23 @@ pub struct Player<S> {
 
 impl<S: Source> Player<S> {
     pub fn new(book: Book, src: S) -> Result<Self, &'static str> {
-        let dec = aac::Decoder::new(&book.config).map_err(|_| "this kind of sound is not supported")?;
-        let step = dec.rate as f64 / RATE as f64;
+        let (dec, rate) = if book.mpeg.is_some() {
+            (Decoder::Mp3(::mp3::Decoder::new(book.rate, book.config[0] as usize)), book.rate)
+        } else {
+            let d = aac::Decoder::new(&book.config).map_err(|_| "this kind of sound is not supported")?;
+            let rate = d.rate;
+            (Decoder::Aac(d), rate)
+        };
+        let early = EARLY[book.mpeg.is_some() as usize];
+        let (step, frame) = (rate as f64 / RATE as f64, book.frame as usize);
         let mut p = Player {
             next: Cursor::default(),
             src,
             dec,
-            ahead: vec![0; AHEAD],
-            ahead_at: 0,
-            ahead_len: 0,
-            packet: Vec::new(),
-            left: vec![0.0; FRAME as usize + 3],
-            right: vec![0.0; FRAME as usize + 3],
+            early,
+            ahead: Ahead::new(AHEAD),
+            left: vec![0.0; frame + 3],
+            right: vec![0.0; frame + 3],
             pos: 0.0,
             step,
             base: 0,
@@ -62,62 +75,66 @@ impl<S: Source> Player<S> {
     }
 
     pub fn seek(&mut self, sample: u64) {
-        let last = self.book.packets - 1;
-        let want = ((sample / FRAME) as usize).min(last);
-        // Each packet overlaps the one before, so decode that one first.
-        let from = want.saturating_sub(1);
-        self.dec.reset();
+        let frame = self.book.frame;
+        let want = ((sample / frame) as usize).min(self.book.packets - 1);
+        let from = want.saturating_sub(self.early);
+        match &mut self.dec {
+            Decoder::Aac(d) => d.reset(),
+            Decoder::Mp3(d) => d.reset(),
+        }
         self.left.fill(0.0);
         self.right.fill(0.0);
         self.ended = false;
-        match self.book.seek(from) {
+        let to = match &self.book.mpeg {
+            Some(x) => Some(x.seek(&mut self.ahead, &mut self.src, from)),
+            None => self.book.seek(from),
+        };
+        match to {
             Some(c) => self.next = c,
             None => return self.ended = true,
         }
-        for _ in from..=want {
+        let faults = self.faults;
+        for i in from..=want {
             self.fill();
-        }
-        self.pos = 3.0 + (sample.min(self.book.length() - 1) % FRAME) as f64;
-    }
-
-    /// Finds `size` bytes at `at`, from memory if they are there.
-    fn load(&mut self, at: u64, size: usize) -> bool {
-        self.packet.clear();
-        if size > AHEAD {
-            return false;
-        }
-        let have = self.ahead_at..self.ahead_at + self.ahead_len as u64;
-        if at < have.start || at + size as u64 > have.end {
-            let n = self.src.len().saturating_sub(at).min(AHEAD as u64) as usize;
-            self.ahead_len = 0;
-            if n < size || !self.src.read_at(at, &mut self.ahead[..n]) {
-                return false;
+            if i < want {
+                self.faults = faults; // only there to warm up
             }
-            (self.ahead_at, self.ahead_len) = (at, n);
         }
-        let i = (at - self.ahead_at) as usize;
-        self.packet.extend_from_slice(&self.ahead[i..i + size]);
-        true
+        self.pos = 3.0 + (sample.min(self.book.length() - 1) % frame) as f64;
     }
 
     fn fill(&mut self) {
-        self.base = self.next.packet as u64 * FRAME;
-        let n = FRAME as usize;
+        self.base = self.next.packet as u64 * self.book.frame;
+        let n = self.book.frame as usize;
         for ch in [&mut self.left, &mut self.right] {
             ch.copy_within(n.., 0);
             ch[3..].fill(0.0);
         }
-        let Some((at, size)) = self.book.next(&mut self.next) else {
-            self.ended = true;
-            return;
+        let found = match &self.book.mpeg {
+            Some(_) if self.next.packet >= self.book.packets => Step::End,
+            Some(x) => {
+                self.next.packet += 1;
+                x.step(&mut self.ahead, &mut self.src, &mut self.next.at)
+            }
+            None => self.book.next(&mut self.next).map_or(Step::End, |(at, size)| Step::Frame(at, size)),
         };
-        if !self.load(at, size) {
+        let (at, size) = match found {
+            Step::Frame(at, size) => (at, size),
+            Step::End => return self.ended = true,
+            Step::Unread => return self.faults += 1,
+        };
+        let Some(packet) = self.ahead.get(&mut self.src, at, size) else {
             self.faults += 1;
             return;
+        };
+        let (done, l, r) = match &mut self.dec {
+            Decoder::Aac(d) => d.decode(packet),
+            Decoder::Mp3(d) => d.decode(packet),
+        };
+        if l.len() == n {
+            self.left[3..].copy_from_slice(l);
+            self.right[3..].copy_from_slice(r);
         }
-        let (done, l, r) = self.dec.decode(&self.packet);
-        self.left[3..].copy_from_slice(l);
-        self.right[3..].copy_from_slice(r);
         self.faults += done.is_err() as u32;
     }
 
@@ -125,8 +142,8 @@ impl<S: Source> Player<S> {
     pub fn render(&mut self, out: &mut [f32]) {
         for o in out.chunks_exact_mut(2) {
             // Needs one sample behind and two ahead.
-            while self.pos >= (FRAME + 1) as f64 && !self.ended {
-                self.pos -= FRAME as f64;
+            while self.pos >= (self.book.frame + 1) as f64 && !self.ended {
+                self.pos -= self.book.frame as f64;
                 self.fill();
             }
             if self.ended {

@@ -12,6 +12,8 @@ almost entirely in Rust.
 ## What it does
 
 - Plays M4B and M4A (AAC-LC, mono or stereo), with chapters and covers
+- Plays MP3s too, one file per book, with chapters and covers if the file has them.
+  An MP3 with a varying bitrate is read through once before it appears.
 - Remembers your place in every book
 - The progress bar is the drive home: a post for each chapter, and the house at
   the end of the book
@@ -76,14 +78,15 @@ You need Rust and Docker. devkitPro runs inside the container.
 - `core/`: the whole app as `no_std` Rust: screens, M4B reader, player, uploads
 - `aac/`: the sound decoder
 - `ffi/` + `switch/`: the Switch app, with one C file to set the hardware up
+- `mp3/`: Symphonia's MP3 decoder, cut down the same way (MPL-2.0)
 - `pc/`: the same app in a window (needs SDL2), and tools to test it. `marlow
   FOLDER` runs it, `marlow check BOOK.m4b` compares our sound with ffmpeg's.
 
 ## Credits and license
 
-The decoder in `aac/` is from [Symphonia](https://github.com/pdeljanov/Symphonia)
+The decoders in `aac/` and `mp3/` are from [Symphonia](https://github.com/pdeljanov/Symphonia)
 by Philip Deljanov and Kostya Shishkov, changed to run without an operating
-system. It stays under the [MPL 2.0](aac/LICENSE). Everything else is
+system. They stay under the [MPL 2.0](aac/LICENSE). Everything else is
 [GPLv3](LICENSE). The fonts are [Barlow](core/fonts/OFL-Barlow.txt) and
 [Literata](core/fonts/OFL-Literata.txt), under the Open Font License.
 

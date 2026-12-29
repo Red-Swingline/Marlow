@@ -96,7 +96,7 @@ fn parse(head: &str) -> Option<Request> {
 /// A name that is safe on the card and can't point outside the folder.
 pub fn safe_name(name: &str) -> Option<&str> {
     let (stem, end) = name.rsplit_once('.')?;
-    let ok = (end.eq_ignore_ascii_case("m4b") || end.eq_ignore_ascii_case("m4a"))
+    let ok = ["m4b", "m4a", "mp3"].iter().any(|e| end.eq_ignore_ascii_case(e))
         && !stem.trim().is_empty()
         && name.len() <= 200
         && !name.starts_with(['.', ' '])
@@ -162,7 +162,7 @@ impl Server {
         let tag = r.get("tag").filter(|t| (1..=16).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric()));
         let total = r.get("size").and_then(|s| s.parse::<u64>().ok());
         let Some(name) = r.get("name").and_then(safe_name) else {
-            return reply(c, "400 Bad Request", "text/plain", "Only .m4b and .m4a files, with a plain name.");
+            return reply(c, "400 Bad Request", "text/plain", "Only .m4b, .m4a and .mp3 files, with a plain name.");
         };
         let (Some(tag), Some(total)) = (tag, total) else { return reply(c, "400 Bad Request", "text/plain", "") };
         if total == 0 || total > MAX_BOOK {

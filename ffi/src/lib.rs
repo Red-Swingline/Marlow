@@ -180,7 +180,8 @@ impl Store for Card {
     fn finish(&mut self, part: &str, name: &str) -> Result<(), &'static str> {
         let part = path(BOOKS, part);
         let book = File::open(&part, READ).map(|mut f| Book::open(&mut f).map(|_| ()));
-        if let Some(Err(e)) = book {
+        // An MP3 may still need to be read through; the library does that.
+        if let Some(Err(e)) = book.filter(|b| !matches!(b, Err(Error::NeedsScan))) {
             unsafe { remove(part.as_ptr()) };
             return Err(if e == Error::Locked { "This book is copy-protected, so Marlow can't play it." } else { "This isn't an audiobook Marlow can play." });
         }

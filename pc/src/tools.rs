@@ -2,7 +2,7 @@
 //! ffmpeg's, packet by packet. `jump` checks that starting anywhere gives the
 //! same sound as playing up to there. `break` opens damaged copies.
 //! `serve FOLDER` runs the upload page on port 18734 with PIN 123456.
-use marlow_core::{m4b::Book, player::Player, web::*, Source};
+use marlow_core::{m4b::{Book, Error}, mpeg, player::Player, web::*, Source};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::time::Instant;
 
@@ -16,12 +16,27 @@ impl Source for Disk {
     }
 }
 
+/// Opens any book, going through it first if it needs that.
+fn open(src: &mut dyn Source) -> Result<Book, Error> {
+    match Book::open(src) {
+        Err(Error::NeedsScan) => {
+            let b = mpeg::scan(src, &mut || true).ok_or(Error::NoSound)?;
+            Book::open_with(src, Some(&b))
+        }
+        r => r,
+    }
+}
+
 fn jump(path: &str) {
-    let open = || Disk(std::fs::File::open(path).unwrap());
-    let mut a = Player::new(Book::open(&mut open()).unwrap(), open()).unwrap();
-    let mut b = Player::new(Book::open(&mut open()).unwrap(), open()).unwrap();
+    let file = || Disk(std::fs::File::open(path).unwrap());
+    let mut a = Player::new(open(&mut file()).unwrap(), file()).unwrap();
+    let mut b = Player::new(open(&mut file()).unwrap(), file()).unwrap();
     let (mut x, mut y) = (vec![0f32; 9600], vec![0f32; 9600]);
     let len = a.book.length();
+    // So many samples in give so many out, exactly.
+    let (mut g, mut z) = (a.book.rate as u64, 48_000);
+    while z > 0 { (g, z) = (z, g % z) }
+    let (inn, out) = (a.book.rate as u64 / g, 48_000 / g);
     let (mut worst, mut slow) = (0, 0f64);
     let mut r = 12345u64;
     for i in 0..300 {
@@ -32,17 +47,17 @@ fn jump(path: &str) {
         a.seek(at);
         slow = slow.max(t.elapsed().as_secs_f64());
         assert!(a.at() == at, "{} {at}", a.at());
-        let early = at.saturating_sub(40 * 1024) / 147 * 147 + at % 147; // same resampling phase
+        let early = at.saturating_sub(40 * a.book.frame) / inn * inn + at % inn; // same resampling phase
         let early = if early > at { at } else { early };
         b.seek(early);
-        let mut skip = vec![0f32; ((at - early) / 147 * 160 * 2) as usize];
+        let mut skip = vec![0f32; ((at - early) / inn * out * 2) as usize];
         b.render(&mut skip);
         a.render(&mut x);
         b.render(&mut y);
         worst = worst.max(x.iter().zip(&y).map(|(p, q)| ((*p - *q).abs() * 32768.0) as i32).max().unwrap());
     }
     a.seek(len - 1000);
-    a.render(&mut x);
+    a.render(&mut vec![0f32; 96000]);
     assert!(a.ended && a.faults == 0 && b.faults == 0);
     println!("  300 jumps: sound differs by at most {worst} of 32768, slowest {:.1} ms", slow * 1e3);
 }
@@ -60,6 +75,15 @@ impl Source for Bytes {
 /// Header and index of a real book, with a little sound, then damaged.
 fn smash(path: &str) {
     let whole = std::fs::read(path).unwrap();
+    if whole[..3] == *b"ID3" {
+        // The tag, and some sound after it; damage lands on both.
+        let n = 10 + whole[6..10].iter().fold(0, |n, b| n << 7 | *b as usize);
+        let small = whole[..(n + 150_000).min(whole.len())].to_vec();
+        let mut spots: Vec<usize> = (0..n).filter(|&i| small[i..i + 4].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())).collect();
+        spots.extend(0..10);
+        spots.extend((n..small.len() - 60).step_by(50));
+        return damage(small, spots);
+    }
     let mdat = 36;
     let moov = mdat + u32::from_be_bytes(whole[mdat..mdat + 4].try_into().unwrap()) as usize;
     let mut small = whole[..mdat].to_vec();
@@ -70,6 +94,9 @@ fn smash(path: &str) {
     let mut spots: Vec<usize> = (200_036..small.len() - 4)
         .filter(|&i| small[i..i + 4].iter().all(|c| c.is_ascii_alphanumeric() || *c == 0xa9)).collect();
     spots.dedup_by(|a, b| *a < *b + 4);
+    damage(small, spots)
+}
+fn damage(small: Vec<u8>, spots: Vec<usize>) {
     let t = Instant::now();
     let (mut n, mut opened, mut slow) = (0, 0, 0f64);
     let mut r = 99u64;
@@ -83,7 +110,7 @@ fn smash(path: &str) {
         if rnd(5) == 0 { let l = rnd(b.0.len()); b.0.truncate(l) }
         n += 1;
         let one = Instant::now();
-        if let Ok(book) = Book::open(&mut b) {
+        if let Ok(book) = open(&mut b) {
             opened += 1;
             let len = book.length();
             if let Ok(mut p) = Player::new(book, b) {
@@ -110,7 +137,7 @@ impl Store for Folder {
     }
     fn finish(&mut self, p: &str, n: &str) -> Result<(), &'static str> {
         let from = self.0.join(p);
-        if Book::open(&mut Disk(std::fs::File::open(&from).unwrap())).is_err() {
+        if open(&mut Disk(std::fs::File::open(&from).unwrap())).is_err() {
             let _ = std::fs::remove_file(from);
             return Err("This isn't an audiobook we can play.");
         }
@@ -137,7 +164,8 @@ pub fn run(a: Vec<String>) {
     }
     let mut src = Disk(std::fs::File::open(path).unwrap());
     let t = Instant::now();
-    let book = Book::open(&mut src).unwrap();
+    let book = open(&mut src).unwrap();
+    println!("  narrator {:?}, series {:?}, ID {:?}, year {:?}, about {} letters, {} Hz, frames of {}{}", book.narrator, book.series, book.asin, book.year, book.about.len(), book.rate, book.frame, if Book::open(&mut src).is_err() { ", needed a scan" } else { "" });
     println!(
         "{} / {}: {:.2} h, {} chapters, cover {} KB, opened in {:.0} ms",
         book.title, book.author, book.length() as f64 / book.rate as f64 / 3600.0, book.chapters.len(),
@@ -153,17 +181,29 @@ pub fn run(a: Vec<String>) {
         .args(["-v", "error", "-flags2", "+skip_manual", "-i", path, "-map", "0:a:0", "-f", "f32le", "-"])
         .stdout(std::process::Stdio::piped()).spawn().unwrap();
     let mut theirs = BufReader::with_capacity(1 << 20, ff.stdout.take().unwrap());
-    let mut dec = aac::Decoder::new(&book.config).unwrap();
-    let mut c = book.seek(0).unwrap();
-    let (mut raw, mut pkt) = (vec![0u8; 1024 * 4 * dec.channels], vec![]);
+    let frame = book.frame as usize;
+    let mut aac = book.mpeg.is_none().then(|| aac::Decoder::new(&book.config).unwrap());
+    let ch = aac.as_ref().map_or(book.config[0] as usize, |d| d.channels);
+    let mut mp3 = mp3::Decoder::new(book.rate, ch);
+    let mut ahead = mpeg::Ahead::new(1 << 20);
+    let mut c = book.seek(0).unwrap_or_default();
+    let mut place = book.mpeg.as_ref().map_or(0, |x| x.start());
+    let mut left = book.packets;
+    let mut next = |src: &mut Disk| match &book.mpeg {
+        Some(x) => {
+            left = left.checked_sub(1)?;
+            match x.step(&mut ahead, src, &mut place) { mpeg::Step::Frame(at, n) => Some((at, n)), _ => None }
+        }
+        None => book.next(&mut c),
+    };
+    let (mut raw, mut pkt) = (vec![0u8; frame * 4 * ch], vec![]);
     let (mut sig, mut err, mut bad, mut failed, mut n, mut worst) = (0f64, 0f64, 0, 0, 0, 0f64);
     let mut spent = 0f64;
-    while let Some((at, size)) = book.next(&mut c) {
+    while let Some((at, size)) = next(&mut src) {
         pkt.resize(size, 0);
         assert!(src.read_at(at, &mut pkt));
         let t = Instant::now();
-        let ch = dec.channels;
-        let (r, l, rr) = dec.decode(&pkt);
+        let (r, l, rr) = match &mut aac { Some(d) => d.decode(&pkt), None => mp3.decode(&pkt) };
         spent += t.elapsed().as_secs_f64();
         failed += r.is_err() as usize;
         if theirs.read_exact(&mut raw).is_err() { println!("ffmpeg ended at packet {n}"); break; }
@@ -175,12 +215,12 @@ pub fn run(a: Vec<String>) {
             e += (x - y) * (x - y);
         }
         sig += s; err += e; n += 1;
-        let rms = (e / (1024 * ch) as f64).sqrt();
+        let rms = (e / (frame * ch) as f64).sqrt();
         worst = worst.max(rms);
         bad += (rms > 1.0 / 32768.0) as usize;
     }
     println!(
         "  {n} packets, {failed} failed, {bad} differ by more than one 16-bit step, worst rms {worst:.2e}, SNR {:.1} dB, decoding {:.0}x real time",
-        10.0 * (sig / err.max(1e-30)).log10(), n as f64 * 1024.0 / book.rate as f64 / spent
+        10.0 * (sig / err.max(1e-30)).log10(), n as f64 * frame as f64 / book.rate as f64 / spent
     );
 }

@@ -1,11 +1,11 @@
-//! Reads the M4B (MP4) container: where each packet of sound is, the
+//! A book, and the M4B (MP4) container it comes in (see mpeg.rs for MP3s): where each packet of sound is, the
 //! chapters, the title and the cover. Files are not trusted: every offset is
 //! checked, and a broken file gives an error, never a panic.
-use crate::Source;
+use crate::{mpeg, Source};
 use alloc::{string::String, vec, vec::Vec};
 
 /// Samples in one AAC packet.
-pub const FRAME: u64 = 1024;
+const FRAME: u64 = 1024;
 /// The index of a 100-hour book is about 60 MB; more than this is not a book.
 const MAX_INDEX: u64 = 96 << 20;
 const MAX_CHAPTERS: usize = 5000;
@@ -18,6 +18,8 @@ pub enum Error {
     Locked,
     /// No AAC sound in it.
     NoSound,
+    /// An MP3 that needs an index; see mpeg::scan.
+    NeedsScan,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -49,6 +51,7 @@ struct Track {
     wide: bool,
 }
 
+#[derive(Default)]
 pub struct Book {
     pub title: String,
     pub author: String,
@@ -56,14 +59,21 @@ pub struct Book {
     pub about: String,
     /// Usually a date.
     pub year: String,
+    pub series: String,
+    /// Its Audible ID, if the file says.
+    pub asin: String,
     pub chapters: Vec<Chapter>,
     pub rate: u32,
-    /// Sets up the decoder.
+    /// Samples in a packet.
+    pub frame: u64,
+    /// Sets up the decoder; for an MP3, just the number of channels.
     pub config: Vec<u8>,
     pub packets: usize,
-    cover: Option<(usize, usize)>,
-    index: Vec<u8>,
+    pub(crate) cover: Option<(usize, usize)>,
+    pub(crate) index: Vec<u8>,
     sound: Track,
+    /// Set if this is an MP3.
+    pub mpeg: Option<mpeg::Index>,
 }
 
 /// Where the next packet is.
@@ -74,7 +84,7 @@ pub struct Cursor {
     run: usize,
     /// Packets left in this chunk.
     left: usize,
-    at: u64,
+    pub(crate) at: u64,
 }
 
 fn be32(b: &[u8], at: usize) -> Option<u32> {
@@ -344,6 +354,14 @@ fn chapter_list(b: &[u8], (at, end): (usize, usize), rate: u32) -> Option<Vec<Ch
 
 impl Book {
     pub fn open(src: &mut dyn Source) -> Result<Book, Error> {
+        Book::open_with(src, None)
+    }
+    /// `scan` is the index from mpeg::scan, for a file that needs one.
+    pub fn open_with(src: &mut dyn Source, scan: Option<&[u8]>) -> Result<Book, Error> {
+        let mut h = [0u8; 8];
+        if src.read_at(0, &mut h) && h[4..] != *b"ftyp" {
+            return mpeg::open(src, scan);
+        }
         let len = src.len();
         let mut p = 0u64;
         let index = loop {
@@ -394,11 +412,6 @@ impl Book {
             let at = find(b, 0, b.len(), &[b"udta", b"chpl"]);
             chapters = at.and_then(|r| chapter_list(b, r, rate)).unwrap_or_default();
         }
-        chapters.retain(|c| c.start < packets as u64 * FRAME);
-        chapters.sort_by_key(|c| c.start);
-        if chapters.first().is_none_or(|c| c.start > 0) {
-            chapters.insert(0, Chapter::default());
-        }
 
         // Tags, in a box that starts with four spare bytes.
         let list = find(b, 0, b.len(), &[b"udta", b"meta"]).and_then(|(p, q)| find(b, p + 4, q, &[b"ilst"]));
@@ -415,16 +428,28 @@ impl Book {
         let (about, year) = (first(&[b"ldes", b"desc", b"\xa9cmt"]), words(b"\xa9day"));
         let cover = tag(b"covr");
         let config = sound.config.clone();
-        Ok(Book { title, author, narrator, about, year, chapters, rate, config, packets, cover, sound, index })
+        let mut b = Book { title, author, narrator, about, year, chapters, rate, frame: FRAME, config, packets, cover, sound, index, ..Book::default() };
+        b.tidy_chapters();
+        Ok(b)
+    }
+
+    /// In order, inside the book, and starting at its start.
+    pub(crate) fn tidy_chapters(&mut self) {
+        let length = self.length();
+        self.chapters.retain(|c| c.start < length);
+        self.chapters.sort_by_key(|c| c.start);
+        if self.chapters.first().is_none_or(|c| c.start > 0) {
+            self.chapters.insert(0, Chapter::default());
+        }
     }
 
     /// In samples.
     pub fn length(&self) -> u64 {
-        self.packets as u64 * FRAME
+        self.packets as u64 * self.frame
     }
     /// A JPEG or PNG.
     pub fn cover(&self) -> Option<&[u8]> {
-        self.cover.map(|(p, q)| &self.index[p..q])
+        self.cover.and_then(|(p, q)| self.index.get(p..q))
     }
     pub fn seek(&self, packet: usize) -> Option<Cursor> {
         self.sound.seek(&self.index, packet)

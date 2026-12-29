@@ -2,7 +2,7 @@
 //! thread runs `Deck::fill`, the librarian reads books and saves places, and
 //! the web thread takes uploads. The screen only ever leaves notes for them.
 use crate::{
-    m4b::{Book, Chapter},
+    m4b::{Chapter, Error},
     player::{Player, RATE},
     meta::{self, Found},
     shelf::{self, Card, Looked},
@@ -154,8 +154,14 @@ impl<H: Host> Deck<H> {
             self.level = 0.0;
             self.stretch.reset();
             let p = host.open(&name).and_then(|mut f| {
-                let b = Book::open(&mut f).ok()?;
-                Player::new(b, f).ok()
+                let b = shelf::open(host, &name, &mut f);
+                if matches!(b, Err(Error::NeedsScan)) {
+                    // Its index is gone: have the librarian make the card again.
+                    host.save(&shelf::key(&name, f.len()), b"");
+                    s.cards.lock().retain(|c| c.name != name);
+                    s.look_again.store(true, Relaxed);
+                }
+                Player::new(b.ok()?, f).ok()
             });
             self.now = p.as_ref().map(|p| {
                 Arc::new(Now { name, rate: p.book.rate, length: p.book.length(), chapters: p.book.chapters.clone() })
@@ -247,17 +253,7 @@ fn save_places<H: Host>(s: &Shared, host: &H) -> bool {
 /// The librarian: finds books, makes their cards, saves places. Returns
 /// whether there may be more to do right away.
 pub fn librarian<H: Host>(s: &Shared, host: &H) -> bool {
-    if save_places(s, host) {
-        return true;
-    }
-    let want = s.want.lock().pop();
-    if let Some(name) = want {
-        let px = host.open(&name).and_then(|mut f| {
-            let b = host.load(&shelf::key(&name, f.len()))?;
-            shelf::unpack(&name, &b).map(|c| c.1)
-        });
-        // Sent even when empty, so the screen stops asking.
-        s.covers.lock().push((name, px.map(|p| shelf::rgba(&p)).unwrap_or_default()));
+    if errand(s, host) {
         return true;
     }
     if s.look_again.swap(false, Relaxed) {
@@ -269,13 +265,17 @@ pub fn librarian<H: Host>(s: &Shared, host: &H) -> bool {
             if s.quit.load(Relaxed) {
                 return false;
             }
-            save_places(s, host); // a big library takes a while
+            while errand(s, host) {} // a big library takes a while
             let Some(mut f) = host.open(&n) else { continue };
             let key = shelf::key(&n, f.len());
             let card = match host.load(&key).and_then(|b| shelf::unpack(&n, &b)) {
                 Some((c, _)) => c,
                 None => {
-                    let (c, px) = shelf::make_card(&n, &mut f);
+                    let made = shelf::make_card(host, &n, &mut f, &mut || {
+                        while errand(s, host) {}
+                        !s.quit.load(Relaxed)
+                    });
+                    let Some((c, px)) = made else { continue };
                     host.save(&key, &shelf::pack(&c, &px));
                     c
                 }
@@ -283,6 +283,24 @@ pub fn librarian<H: Host>(s: &Shared, host: &H) -> bool {
             s.cards.lock().push(Arc::new(card));
         }
         s.scanned.store(true, Relaxed);
+        return true;
+    }
+    false
+}
+
+/// The small jobs that can't wait for a long one: places and covers.
+fn errand<H: Host>(s: &Shared, host: &H) -> bool {
+    if save_places(s, host) {
+        return true;
+    }
+    let want = s.want.lock().pop();
+    if let Some(name) = want {
+        let px = host.open(&name).and_then(|mut f| {
+            let b = host.load(&shelf::key(&name, f.len()))?;
+            shelf::unpack(&name, &b).map(|c| c.1)
+        });
+        // Sent even when empty, so the screen stops asking.
+        s.covers.lock().push((name, px.map(|p| shelf::rgba(&p)).unwrap_or_default()));
         return true;
     }
     false

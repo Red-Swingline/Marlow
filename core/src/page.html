@@ -8,7 +8,7 @@ li{list-style:none;margin:1rem 0;overflow-wrap:anywhere}ul{padding:0}progress{di
 </style>
 <h1>Add audiobooks</h1>
 <label>PIN on the Switch <input id="pin" inputmode="numeric" autocomplete="off" maxlength="6"></label>
-<label id="drop">Drop .m4b files here, or tap to choose<input id="files" type="file" multiple accept=".m4b,.m4a,audio/mp4,audio/x-m4b"></label>
+<label id="drop">Drop .m4b or .mp3 files here, or tap to choose<input id="files" type="file" multiple accept=".m4b,.m4a,.mp3,audio/mp4,audio/x-m4b,audio/mpeg"></label>
 <ul id="list" aria-live="polite"></ul>
 <script>
 const $=i=>document.getElementById(i),PIECE=8<<20,wait=ms=>new Promise(r=>setTimeout(r,ms));

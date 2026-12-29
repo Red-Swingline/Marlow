@@ -1,5 +1,5 @@
 //! Book details from Audible's public catalog: narrator, series, description
-//! and cover. It is sent a title and an author, nothing else. A match must
+//! and cover. It is sent a title and an author, or the ID in the file, nothing else. A match must
 //! agree on the running time too, so another edition is never taken by mistake.
 use crate::shelf::Card;
 use alloc::{format, string::String, vec, vec::Vec};
@@ -39,6 +39,9 @@ pub fn searches(c: &Card) -> Vec<String> {
     if c.title.trim().is_empty() {
         return out;
     }
+    if is_id(&c.asin) {
+        out.push(search(&c.asin));
+    }
     // The catalog wants one author.
     let author = c.author.split([',', ';', '&']).next().unwrap_or("").trim();
     for t in [c.title.trim(), short(&c.title)] {
@@ -59,11 +62,14 @@ pub fn ask_for(c: &Card) -> String {
     String::from(format!("{} {author}", short(&c.title)).trim())
 }
 
+fn is_id(t: &str) -> bool {
+    t.len() == 10 && t.bytes().all(|b| b.is_ascii_alphanumeric()) && t.bytes().filter(u8::is_ascii_digit).count() >= 2
+}
+
 /// What someone typed: an Audible ID, or words to look for.
 pub fn search(typed: &str) -> String {
     let t = typed.trim();
-    let id = t.len() == 10 && t.bytes().all(|b| b.is_ascii_alphanumeric()) && t.bytes().filter(u8::is_ascii_digit).count() >= 2;
-    if id {
+    if is_id(t) {
         format!("{HOST}/{}?{FIELDS}", t.to_ascii_uppercase())
     } else {
         format!("{HOST}?num_results=20&products_sort_by=Relevance&{FIELDS}&keywords={}", escape(t))

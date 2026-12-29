@@ -1,0 +1,10 @@
+[package]
+name = "mp3"
+version = "0.1.0"
+license = "MPL-2.0"
+edition = "2021"
+description = "Symphonia's MP3 decoder, cut down to run without an operating system"
+
+[dependencies]
+aac = { path = "../aac" }
+lazy_static = { version = "1.5", features = ["spin_no_std"] }

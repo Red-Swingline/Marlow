@@ -14,7 +14,7 @@
 #![allow(dead_code)]
 extern crate alloc;
 
-mod bit;
+pub mod bit;
 mod codebooks;
 mod common;
 mod cpe;
@@ -34,9 +34,10 @@ pub(crate) const MAX_SIZE: usize = 1 << 16;
 pub const FRAME: usize = 1024;
 
 /// The few names the original files expect from the standard library.
-pub(crate) mod std {
+#[doc(hidden)]
+pub mod std {
     pub use alloc::collections;
-    pub use core::{cmp, convert, f32, f64, mem, num};
+    pub use core::{cmp, convert, f32, f64, fmt, mem, num};
     pub mod io {
         #[derive(Debug, Clone, Copy)]
         pub struct Error(pub &'static str);
@@ -61,21 +62,23 @@ pub mod errors {
         }
     }
     pub type Result<T> = core::result::Result<T, Error>;
-    pub(crate) fn decode_error<T>(why: &'static str) -> Result<T> {
+    pub fn decode_error<T>(why: &'static str) -> Result<T> {
         Err(Error::Decode(why))
     }
-    pub(crate) fn unsupported_error<T>(why: &'static str) -> Result<T> {
+    pub fn unsupported_error<T>(why: &'static str) -> Result<T> {
         Err(Error::Unsupported(why))
     }
 }
 
-pub(crate) mod prelude {
+#[doc(hidden)]
+pub mod prelude {
     pub use alloc::{boxed::Box, vec, vec::Vec};
     /// Float functions that live in `std`, from libm.
     pub trait Float: Sized {
         fn sin(self) -> Self;
         fn cos(self) -> Self;
         fn sqrt(self) -> Self;
+        fn tan(self) -> Self;
         fn powf(self, e: Self) -> Self;
         fn powi(self, e: i32) -> Self;
         fn sin_cos(self) -> (Self, Self);
@@ -84,6 +87,7 @@ pub(crate) mod prelude {
         fn sin(self) -> f32 { libm::sinf(self) }
         fn cos(self) -> f32 { libm::cosf(self) }
         fn sqrt(self) -> f32 { libm::sqrtf(self) }
+        fn tan(self) -> f32 { libm::tanf(self) }
         fn powf(self, e: f32) -> f32 { libm::powf(self, e) }
         fn powi(self, e: i32) -> f32 { libm::powf(self, e as f32) }
         fn sin_cos(self) -> (f32, f32) { libm::sincosf(self) }
@@ -92,6 +96,7 @@ pub(crate) mod prelude {
         fn sin(self) -> f64 { libm::sin(self) }
         fn cos(self) -> f64 { libm::cos(self) }
         fn sqrt(self) -> f64 { libm::sqrt(self) }
+        fn tan(self) -> f64 { libm::tan(self) }
         fn powf(self, e: f64) -> f64 { libm::pow(self, e) }
         fn powi(self, e: i32) -> f64 { libm::pow(self, e as f64) }
         fn sin_cos(self) -> (f64, f64) { libm::sincos(self) }

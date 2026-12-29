@@ -337,12 +337,15 @@ impl App {
                 }
             }
             Screen::Player => {
+                let parts = s.now().is_none_or(|n| n.chapters.len() > 1);
                 let speed = s.speed.load(Relaxed);
                 match k {
                     A => self.toggle(s),
                     B => self.go(Screen::Library),
                     LEFT => s.nudge(-30),
                     RIGHT => s.nudge(30),
+                    L if !parts => s.nudge(-300),
+                    R if !parts => s.nudge(300),
                     L | R => if let Some(n) = s.now() {
                         let at = s.at.load(Relaxed);
                         let i = n.chapter_at(at);
@@ -884,6 +887,8 @@ impl App {
         let speed = s.speed.load(Relaxed).max(1) as u64;
         let mut y = (y + 58.0).max(288.0);
         match &now {
+            // One long file: its time and what is left are on the road below.
+            Some(n) if n.chapters.len() < 2 => {}
             Some(n) => {
                 let i = n.chapter_at(at);
                 let name = &n.chapters[i].title;
@@ -919,7 +924,7 @@ impl App {
         let t = if s.ended.load(Relaxed) { "Home.".into() } else { t };
         c.text(Face::Bold, 22.0, ROAD_X + ROAD_W - c.width(Face::Bold, 22.0, &t), ROAD + 46.0, INK, &t);
         self.hints(&[
-            ("A", if playing { "Pause" } else { "Play" }, A), ("‹", "", LEFT), ("›", "30 s", RIGHT), ("L", "", L), ("R", "Chapter", R),
+            ("A", if playing { "Pause" } else { "Play" }, A), ("‹", "", LEFT), ("›", "30 s", RIGHT), ("L", "", L), ("R", if now.as_ref().is_some_and(|n| n.chapters.len() < 2) { "5 min" } else { "Chapter" }, R),
             ("ZL", "", ZL), ("ZR", "Speed", ZR), ("Y", "Sleep", Y), ("X", "Screen off", X), ("−", "Chapters", MINUS), ("B", "Library", B),
         ]);
     }

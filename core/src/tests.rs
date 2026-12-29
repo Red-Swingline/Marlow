@@ -283,3 +283,97 @@ fn waiting_for_a_lock_naps() {
         assert_eq!(w.join().unwrap(), 0);
     });
 }
+
+struct Mem(Vec<u8>);
+impl crate::Source for Mem {
+    fn len(&mut self) -> u64 { self.0.len() as u64 }
+    fn read_at(&mut self, at: u64, b: &mut [u8]) -> bool {
+        let Some(s) = self.0.get(at as usize..).and_then(|s| s.get(..b.len())) else { return false };
+        b.copy_from_slice(s);
+        true
+    }
+}
+/// An empty MPEG 1 frame, 44.1 kHz stereo, with bitrate number `rate`.
+fn mp3_frame(rate: u8, pad: bool) -> Vec<u8> {
+    let h = [0xff, 0xfb, rate << 4 | (pad as u8) << 1, 0];
+    let mut f = vec![0; mp3::head(h).unwrap().size];
+    f[..4].copy_from_slice(&h);
+    f
+}
+fn id3(frames: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
+    let mut b = vec![];
+    for (n, d) in frames {
+        b.extend(*n);
+        b.extend((d.len() as u32).to_be_bytes());
+        b.extend([0, 0]);
+        b.extend(d);
+    }
+    let n = b.len();
+    let mut t = b"ID3\x03\0\0".to_vec();
+    t.extend([(n >> 21) as u8 & 127, (n >> 14) as u8 & 127, (n >> 7) as u8 & 127, n as u8 & 127]);
+    t.extend(b);
+    t
+}
+#[test]
+fn mp3_frames_are_counted_the_same_from_anywhere() {
+    use crate::{m4b::*, mpeg::*};
+    // Frames of every length, with rubbish after some, as in a damaged file.
+    let mut b = id3(&[(b"TIT2", b"\0Name".to_vec())]);
+    let mut starts = vec![];
+    for i in 0..1000usize {
+        if i % 97 == 50 { b.extend(vec![0xff; i % 300]); b.extend([0; 9]) }
+        starts.push(b.len() as u64);
+        b.extend(mp3_frame((i * 7 % 14 + 1) as u8, i % 3 == 0));
+    }
+    b.extend(b"TAG"); b.extend([0; 125]);
+    let mut m = Mem(b);
+    assert_eq!(Book::open(&mut m).err(), Some(Error::NeedsScan));
+    assert!(scan(&mut m, &mut || true).is_some());
+    let made = scan(&mut m, &mut || true).unwrap();
+    let book = Book::open_with(&mut m, Some(&made)).ok().unwrap();
+    assert_eq!((book.packets, &book.title[..], book.chapters.len()), (1000, "Name", 1));
+    let (x, mut ahead) = (book.mpeg.as_ref().unwrap(), Ahead::new(256 << 10));
+    for n in (0..1000).rev() {
+        let mut c = x.seek(&mut ahead, &mut m, n);
+        let Step::Frame(at, _) = x.step(&mut ahead, &mut m, &mut c.at) else { panic!("{n}") };
+        assert_eq!(at, starts[n], "frame {n}");
+    }
+    // Another file's index is refused, and so is a broken one.
+    m.0.push(0);
+    assert_eq!(Book::open_with(&mut m, Some(&made)).err(), Some(Error::NeedsScan));
+    m.0.pop();
+    assert_eq!(Book::open_with(&mut m, Some(&made[..made.len() - 1])).err(), Some(Error::NeedsScan));
+}
+#[test]
+fn mp3_tags_give_the_book_its_name_and_chapters() {
+    use crate::{m4b::*, meta, shelf};
+    let own = |k: &str, v: &str| (&b"TXXX"[..], format!("\x03{k}\0{v}").into_bytes());
+    let chap = |i: u8, ms: u32, name: &str| {
+        let mut d = vec![b'c', i, 0];
+        d.extend(ms.to_be_bytes()); d.extend([0; 12]);
+        d.extend(b"TIT2"); d.extend((name.len() as u32 + 1).to_be_bytes()); d.extend([0, 0, 3]); d.extend(name.bytes());
+        (&b"CHAP"[..], d)
+    };
+    let wide: Vec<u8> = [1, 0xff, 0xfe].into_iter().chain("Größe 本".encode_utf16().flat_map(|c| c.to_le_bytes())).collect();
+    let mut b = id3(&[
+        (b"TIT2", wide), (b"TPE1", b"\0A. Author".to_vec()), own("narrated_by", "N"), own("SERIES", "S"), own("SERIES-PART", "5"),
+        own("asin", "B0CW23CC7L"), chap(1, 0, "Start"), chap(3, 9_000, "Late"), chap(2, 5_000, "Middle"), chap(4, 90_000_000, "Outside"),
+        (b"APIC", b"\0image/png\0\x03\0PICTURE".to_vec()),
+    ]);
+    // Evenly long frames need no index; padding as programs do it.
+    let (each, mut sum) = (144.0 * 64000.0 / 44100.0, 0);
+    for i in 0..1000 {
+        let next = ((i + 1) as f64 * each) as usize;
+        let f = mp3_frame(5, next - sum > 208);
+        sum += f.len();
+        b.extend(f);
+    }
+    let book = Book::open(&mut Mem(b)).ok().unwrap();
+    assert_eq!((&book.title[..], &book.author[..], &book.narrator[..], &book.series[..]), ("Größe 本", "A. Author", "N", "S, Book 5"));
+    assert_eq!((book.packets, book.cover()), (1000, Some(&b"PICTURE"[..])));
+    assert_eq!(book.chapters.iter().map(|c| (c.start, &c.title[..])).collect::<Vec<_>>(), [(0, "Start"), (220_500, "Middle"), (396_900, "Late")]);
+    // The ID is asked for first, and survives being saved.
+    let card = shelf::Card { title: book.title, asin: book.asin, ..Default::default() };
+    assert!(meta::searches(&card)[0].contains("/products/B0CW23CC7L?"));
+    assert_eq!(shelf::unpack("", &shelf::pack(&card, &[])).unwrap().0, card);
+}

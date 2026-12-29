@@ -2,7 +2,7 @@
 //! cover so the library opens at once.
 use crate::{
     m4b::{Book, Error},
-    meta,
+    meta, mpeg,
     Host, Source,
 };
 use alloc::{format, string::String, vec, vec::Vec};
@@ -91,6 +91,8 @@ pub struct Card {
     pub year: String,
     pub about: String,
     pub looked: Looked,
+    /// The Audible ID, if the file says.
+    pub asin: String,
 }
 
 /// Whether the book's details have been looked up online.
@@ -114,12 +116,48 @@ pub fn key(name: &str, size: u64) -> String {
     format!("{h:016x}.card")
 }
 
-/// Reads a book's card from the book itself, with its cover as RGB.
-pub fn make_card(name: &str, src: &mut dyn Source) -> (Card, Vec<u8>) {
+/// The name of the index of an MP3 that needs one.
+pub fn index_key(name: &str, size: u64) -> String {
+    key(name, size).replace(".card", ".index")
+}
+
+/// Opens a book, with its index if it needs one.
+pub fn open(host: &impl Host, name: &str, src: &mut dyn Source) -> Result<Book, Error> {
+    match Book::open(src) {
+        Err(Error::NeedsScan) => {
+            let b = host.load(&index_key(name, src.len())).ok_or(Error::NeedsScan)?;
+            Book::open_with(src, Some(&b))
+        }
+        r => r,
+    }
+}
+
+/// Reads a book's card from the book itself, with its cover as RGB. May need
+/// to read all of an MP3 first; `go_on` is asked often, and None is a stop.
+pub fn make_card(host: &impl Host, name: &str, src: &mut dyn Source, go_on: &mut dyn FnMut() -> bool) -> Option<(Card, Vec<u8>)> {
+    let mut book = open(host, name, src);
+    if matches!(book, Err(Error::NeedsScan)) {
+        let mut stopped = false;
+        let made = mpeg::scan(src, &mut || {
+            stopped = !go_on();
+            !stopped
+        });
+        if stopped {
+            return None;
+        }
+        if let Some(b) = made {
+            host.save(&index_key(name, src.len()), &b);
+            book = Book::open_with(src, Some(&b));
+        }
+    }
+    Some(card(name, book))
+}
+
+fn card(name: &str, book: Result<Book, Error>) -> (Card, Vec<u8>) {
     let stem = name.rsplit_once('.').map_or(name, |x| x.0);
     let mut c = Card { name: name.into(), title: stem.into(), ..Card::default() };
-    match Book::open(src) {
-        Ok(b) if aac::Decoder::new(&b.config).is_ok() => {
+    match book {
+        Ok(b) if b.mpeg.is_some() || aac::Decoder::new(&b.config).is_ok() => {
             if !b.title.is_empty() {
                 c.title = b.title.clone();
             }
@@ -127,6 +165,7 @@ pub fn make_card(name: &str, src: &mut dyn Source) -> (Card, Vec<u8>) {
             c.narrator = b.narrator.clone();
             c.year = meta::year(&b.year);
             c.about = meta::plain(&b.about);
+            (c.series, c.asin) = (b.series.clone(), b.asin.clone());
             c.length = b.length();
             c.rate = b.rate;
             if let Some(px) = b.cover().and_then(picture) {
@@ -141,7 +180,7 @@ pub fn make_card(name: &str, src: &mut dyn Source) -> (Card, Vec<u8>) {
 }
 
 pub fn pack(c: &Card, cover: &[u8]) -> Vec<u8> {
-    let mut b = b"MRL2".to_vec();
+    let mut b = b"MRL3".to_vec();
     b.extend(c.length.to_le_bytes());
     b.extend(c.rate.to_le_bytes());
     b.push(match c.problem {
@@ -150,7 +189,7 @@ pub fn pack(c: &Card, cover: &[u8]) -> Vec<u8> {
         _ => 2,
     });
     b.push(c.looked as u8);
-    for s in [&c.title, &c.author, &c.narrator, &c.series, &c.year, &c.about] {
+    for s in [&c.title, &c.author, &c.narrator, &c.series, &c.year, &c.about, &c.asin] {
         let s = &s.as_bytes()[..s.len().min(u16::MAX as usize)];
         b.extend((s.len() as u16).to_le_bytes());
         b.extend(s);
@@ -160,7 +199,9 @@ pub fn pack(c: &Card, cover: &[u8]) -> Vec<u8> {
 }
 
 pub fn unpack(name: &str, b: &[u8]) -> Option<(Card, Vec<u8>)> {
-    let b = b.strip_prefix(b"MRL2")?;
+    // Version 2 had no Audible ID.
+    let old = b.starts_with(b"MRL2");
+    let b = b.strip_prefix(b"MRL2").or(b.strip_prefix(b"MRL3"))?;
     let (head, mut rest) = (b.get(..14)?, b.get(14..)?);
     let mut words = || {
         let n = u16::from_le_bytes(rest.get(..2)?.try_into().ok()?) as usize;
@@ -169,6 +210,7 @@ pub fn unpack(name: &str, b: &[u8]) -> Option<(Card, Vec<u8>)> {
         Some(s)
     };
     let (title, author, narrator, series, year, about) = (words()?, words()?, words()?, words()?, words()?, words()?);
+    let asin = if old { String::new() } else { words()? };
     let cover = rest.len() == COVER * COVER * 3;
     if !cover && !rest.is_empty() {
         return None;
@@ -190,6 +232,7 @@ pub fn unpack(name: &str, b: &[u8]) -> Option<(Card, Vec<u8>)> {
             2 => Looked::Nothing,
             _ => Looked::NotYet,
         },
+        asin,
     };
     Some((card, rest.to_vec()))
 }
