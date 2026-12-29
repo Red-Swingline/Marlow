@@ -35,6 +35,11 @@ To find book details, Marlow sends titles and authors to Audible (Amazon). You
 can turn that off on the Add books screen. The catalog isn't an official public
 service, so it may stop working one day; everything else would carry on.
 
+If lookups fail, check the date in System Settings first. A Switch that can't
+reach Nintendo's servers doesn't set its own clock, and secure connections fail
+when the date is wrong. The Add books screen shows what went wrong, and
+`/switch/marlow/internet.log` on the SD card has the details.
+
 ## Trying it
 
 Build it (below), put `marlow.nro` in `/switch/` on the SD card, and start it
