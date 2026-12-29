@@ -40,13 +40,13 @@ impl Host for Pc {
         use std::hash::{BuildHasher, Hasher};
         std::collections::hash_map::RandomState::new().build_hasher().finish()
     }
-    fn fetch(&self, url: &str, max: usize) -> Option<Vec<u8>> {
+    fn fetch(&self, url: &str, max: usize) -> Result<Vec<u8>, String> {
         if std::env::var_os("MARLOW_OFFLINE").is_some() {
-            return None;
+            return Err("offline".into());
         }
         let o = std::process::Command::new("curl")
-            .args(["-sfL", "--proto", "=https", "--proto-redir", "=https", "-m", "20", "--max-filesize", &max.to_string(), "--", url]).output().ok()?;
-        o.status.success().then_some(o.stdout)
+            .args(["-sfL", "--proto", "=https", "--proto-redir", "=https", "-m", "20", "--max-filesize", &max.to_string(), "--", url]).output().map_err(|e| e.to_string())?;
+        if o.status.success() { Ok(o.stdout) } else { Err(format!("curl {}", o.status)) }
     }
     fn rest(&self) {
         std::thread::sleep(Duration::from_millis(50));

@@ -12,7 +12,21 @@ use crate::{
 };
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
-use spin::Mutex;
+use spin::{mutex::spin::SpinMutex, relax::RelaxStrategy, Once};
+
+/// How a thread naps while another holds a lock. On the Switch a thread that
+/// only spins would keep a less important one on its core from ever letting go.
+pub static NAP: Once<fn()> = Once::new();
+pub struct Nap;
+impl RelaxStrategy for Nap {
+    fn relax() {
+        match NAP.get() {
+            Some(nap) => nap(),
+            None => core::hint::spin_loop(),
+        }
+    }
+}
+type Mutex<T> = SpinMutex<T, Nap>;
 
 /// The sleep timer's last seconds fade out.
 const FADE: i64 = 20 * RATE as i64;
@@ -47,9 +61,14 @@ pub struct Shared {
     pub places: Mutex<Option<Vec<u8>>>,
     /// Look books up online.
     pub online: AtomicBool,
-    /// A search typed on the screen, and its answer; Err is no internet.
+    /// A search typed on the screen, and its answer; Err says what went wrong.
     pub asked: Mutex<Option<String>>,
-    pub answer: Mutex<Option<Result<Vec<Found>, ()>>>,
+    pub answer: Mutex<Option<Result<Vec<Found>, String>>>,
+    /// Failed lookups in a row, and when to try again on our own.
+    fails: AtomicU32,
+    /// Why the last lookup failed.
+    pub trouble: Mutex<Option<String>>,
+    retry_at: AtomicU64,
     /// The details chosen for a book.
     pub picked: Mutex<Option<(String, Found)>>,
     // Uploads
@@ -217,12 +236,18 @@ impl<H: Host> Deck<H> {
     }
 }
 
+fn save_places<H: Host>(s: &Shared, host: &H) -> bool {
+    let b = s.places.lock().take();
+    b.is_some_and(|b| {
+        host.save(shelf::PLACES, &b);
+        true
+    })
+}
+
 /// The librarian: finds books, makes their cards, saves places. Returns
 /// whether there may be more to do right away.
 pub fn librarian<H: Host>(s: &Shared, host: &H) -> bool {
-    let save = s.places.lock().take();
-    if let Some(b) = save {
-        host.save("places.txt", &b);
+    if save_places(s, host) {
         return true;
     }
     let want = s.want.lock().pop();
@@ -244,6 +269,7 @@ pub fn librarian<H: Host>(s: &Shared, host: &H) -> bool {
             if s.quit.load(Relaxed) {
                 return false;
             }
+            save_places(s, host); // a big library takes a while
             let Some(mut f) = host.open(&n) else { continue };
             let key = shelf::key(&n, f.len());
             let card = match host.load(&key).and_then(|b| shelf::unpack(&n, &b)) {
@@ -262,6 +288,13 @@ pub fn librarian<H: Host>(s: &Shared, host: &H) -> bool {
     false
 }
 
+const ODD: &str = "it sent something Marlow can't read";
+
+/// Microseconds to wait after failure `n`: 30 s, doubling up to 32 min.
+fn wait(n: u32) -> u64 {
+    30_000_000 << n.min(6)
+}
+
 /// Looks books up in Audible's catalog: first whatever the screen asked for,
 /// then any book that has no details yet. Returns false when there is nothing
 /// to do, or no internet, so try again later.
@@ -276,14 +309,19 @@ pub fn finder<H: Host>(s: &Shared, host: &H) -> bool {
     }
     let asked = s.asked.lock().take();
     if let Some(words) = asked {
-        let found = host.fetch(&meta::search(&words), 1 << 20).and_then(|p| meta::list(&p));
+        let found = host.fetch(&meta::search(&words), 1 << 20).and_then(|p| meta::list(&p).ok_or_else(|| ODD.into()));
+        *s.trouble.lock() = found.as_ref().err().cloned();
+        if found.is_ok() {
+            s.fails.store(0, Relaxed);
+            s.retry_at.store(0, Relaxed);
+        }
         // A newer question may have come meanwhile; its answer is on the way.
         if s.asked.lock().is_none() {
-            *s.answer.lock() = Some(found.ok_or(()));
+            *s.answer.lock() = Some(found);
         }
         return true;
     }
-    if !s.online.load(Relaxed) || !s.scanned.load(Relaxed) {
+    if !s.online.load(Relaxed) || !s.scanned.load(Relaxed) || host.micros() < s.retry_at.load(Relaxed) {
         return false;
     }
     let next = s.cards.lock().iter().find(|c| c.problem.is_none() && c.looked == Looked::NotYet).cloned();
@@ -291,7 +329,14 @@ pub fn finder<H: Host>(s: &Shared, host: &H) -> bool {
     let mut found = None;
     for url in meta::searches(&card) {
         // No page, or not the catalog's kind (a hotel's sign-in page, say).
-        let Some(f) = host.fetch(&url, 1 << 20).and_then(|p| meta::choose(&card, &p)) else { return false };
+        let f = host.fetch(&url, 1 << 20).and_then(|p| meta::choose(&card, &p).ok_or_else(|| ODD.into()));
+        *s.trouble.lock() = f.as_ref().err().cloned();
+        let Ok(f) = f else {
+            let n = s.fails.fetch_add(1, Relaxed);
+            s.retry_at.store(host.micros() + wait(n), Relaxed);
+            return false;
+        };
+        s.fails.store(0, Relaxed);
         found = f;
         if found.is_some() {
             break;
@@ -309,7 +354,7 @@ fn put_details<H: Host>(s: &Shared, host: &H, card: &Card, found: Option<Found>)
         let key = shelf::key(&card.name, size);
         let mut px = host.load(&key).and_then(|b| shelf::unpack(&card.name, &b)).map(|c| c.1).unwrap_or_default();
         if !new.cover {
-            if let Some(p) = art.and_then(|u| host.fetch(&u, 4 << 20)).and_then(|b| shelf::picture(&b)) {
+            if let Some(p) = art.and_then(|u| host.fetch(&u, 4 << 20).ok()).and_then(|b| shelf::picture(&b)) {
                 (px, new.cover) = (p, true);
             }
         }

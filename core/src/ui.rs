@@ -96,7 +96,7 @@ pub struct App {
     about: String,
     from: Screen,
     words: String,
-    hits: Option<Result<Vec<Found>, ()>>,
+    hits: Option<Result<Vec<Found>, String>>,
     // Hands
     was: u32,
     again: u64,
@@ -134,7 +134,7 @@ fn dice(n: u32) -> f32 {
 
 impl App {
     pub fn new(host: &impl Host, s: &Shared) -> Self {
-        let places = host.load("places.txt").and_then(|b| shelf::read_places(&b)).unwrap_or_default();
+        let places = shelf::load_places(host);
         s.online.store(host.load("offline").is_none_or(|b| b.is_empty()), Relaxed);
         App {
             canvas: Canvas::default(),
@@ -223,7 +223,7 @@ impl App {
     pub fn close(&mut self, s: &Shared, host: &impl Host) {
         self.note_place(s);
         *s.places.lock() = None;
-        host.save("places.txt", &shelf::write_places(&self.places));
+        host.save(shelf::PLACES, &shelf::write_places(&self.places));
     }
 
     fn sort(&mut self) {
@@ -985,7 +985,7 @@ impl App {
         let text = if !card.about.is_empty() { &card.about[..] } else {
             match (card.looked, s.online.load(Relaxed)) {
                 (Looked::Nothing, _) => "No match in Audible's catalog. Press Y to look for it yourself.",
-                (Looked::NotYet, true) => "Details arrive when there is internet.",
+                (Looked::NotYet, true) => "Not looked up yet. Marlow keeps trying while there is internet; press Y to search now.",
                 _ => "No description. Press Y to look for one.",
             }
         };
@@ -1011,14 +1011,20 @@ impl App {
         let t = c.clip(Face::Plain, 24.0, &self.words, W - 300.0);
         c.text(Face::Plain, 24.0, 126.0, 167.0, INK, &t);
         self.acts.push(([100.0, 124.0, W - 200.0, 70.0], Act::Key(X)));
+        let failed;
         let say = match &self.hits {
             None => Some("Looking in Audible's catalog…"),
-            Some(Err(())) => Some("Couldn't reach Audible. Is the Switch online?"),
+            Some(Err(why)) => {
+                failed = format!("Couldn't search Audible: {why}.");
+                Some(&failed[..])
+            }
             Some(Ok(h)) if h.is_empty() => Some("Nothing found. Press X to try other words, or the Audible ID (it starts with B0)."),
             _ => None,
         };
         if let Some(t) = say {
-            c.text(Face::Plain, 25.0, 100.0, 250.0, DIM, t);
+            for (i, l) in c.wrap(Face::Plain, 25.0, t, W - 200.0, 4).iter().enumerate() {
+                c.text(Face::Plain, 25.0, 100.0, 250.0 + i as f32 * 34.0, DIM, l);
+            }
         }
         if let Some(Ok(h)) = &self.hits {
             self.pick = self.pick.min(h.len().saturating_sub(1));
@@ -1091,6 +1097,13 @@ impl App {
             y += 52.0;
         }
         let on = s.online.load(Relaxed);
+        let trouble = s.trouble.lock().clone().filter(|_| on);
+        if let Some(why) = trouble {
+            let t = format!("Couldn't look books up: {why}.");
+            for (i, l) in c.wrap(Face::Plain, 20.0, &t, W - 200.0, 2).iter().enumerate() {
+                c.text(Face::Plain, 20.0, 100.0, 550.0 + i as f32 * 26.0, WARN, l);
+            }
+        }
         c.text(Face::Plain, 20.0, 100.0, 612.0, DIM, if on {
             "Book details: on. Titles and authors are sent to Audible (Amazon) to find narrators and descriptions."
         } else {

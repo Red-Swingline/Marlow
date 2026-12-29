@@ -3,7 +3,7 @@
 use crate::{
     m4b::{Book, Error},
     meta,
-    Source,
+    Host, Source,
 };
 use alloc::{format, string::String, vec, vec::Vec};
 use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
@@ -56,6 +56,24 @@ pub fn read_places(b: &[u8]) -> Option<Vec<Place>> {
             })
         })
         .collect()
+}
+
+pub const PLACES: &str = "places.txt";
+const BACKUP: &str = "places.old";
+
+/// Reads the places, or the newest whole copy if they are damaged. Keeps a
+/// copy from each start, and never lets a damaged file be lost.
+pub fn load_places(host: &impl Host) -> Vec<Place> {
+    let main = host.load(PLACES);
+    if let Some(b) = &main {
+        if let Some(p) = read_places(b) {
+            host.save(BACKUP, b);
+            return p;
+        }
+        host.save("places.bad", b);
+    }
+    // ".new" is whole if the power went just before it took the old one's place.
+    ["places.txt.new", BACKUP].iter().find_map(|k| read_places(&host.load(k)?)).unwrap_or_default()
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

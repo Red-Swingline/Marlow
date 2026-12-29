@@ -173,3 +173,113 @@ fn the_right_edition_or_none() {
     assert!(search("nightstand").ends_with("keywords=nightstand") && search("Ann Leckie").ends_with("keywords=Ann%20Leckie"));
     assert_eq!(plain("a < b &bogus; &#8217;x  <i>y</i> <"), "a < b &bogus; ’x y <");
 }
+
+/// A host with no internet that counts how often it is asked.
+struct Cut(core::sync::atomic::AtomicU64, core::sync::atomic::AtomicU32);
+struct NoFile;
+impl crate::Source for NoFile {
+    fn len(&mut self) -> u64 { 0 }
+    fn read_at(&mut self, _: u64, _: &mut [u8]) -> bool { false }
+}
+impl crate::Host for Cut {
+    type File = NoFile;
+    fn list(&self) -> alloc::vec::Vec<alloc::string::String> { alloc::vec![] }
+    fn open(&self, _: &str) -> Option<NoFile> { None }
+    fn load(&self, _: &str) -> Option<alloc::vec::Vec<u8>> { None }
+    fn save(&self, _: &str, _: &[u8]) -> bool { true }
+    fn micros(&self) -> u64 { self.0.load(core::sync::atomic::Ordering::Relaxed) }
+    fn random(&self) -> u64 { 4 }
+    fn fetch(&self, _: &str, _: usize) -> Result<alloc::vec::Vec<u8>, alloc::string::String> {
+        self.1.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        Err("cut off".into())
+    }
+    fn rest(&self) {}
+}
+#[test]
+fn failed_lookups_wait() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let (h, s) = (Cut(Default::default(), Default::default()), crate::engine::Shared::new());
+    s.scanned.store(true, Relaxed);
+    let card = crate::shelf::Card { name: "a.m4b".into(), title: "A".into(), ..Default::default() };
+    s.cards.lock().push(alloc::sync::Arc::new(card));
+    // A day of asking every 50 ms: 6 waits of 30 s to 16 min, then every 32.
+    for t in 0..24 * 3600 * 20u64 {
+        h.0.store(t * 50_000, Relaxed);
+        crate::engine::finder(&s, &h);
+    }
+    assert!((45..=60).contains(&h.1.load(Relaxed)), "{}", h.1.load(Relaxed));
+    // Someone searching doesn't wait, and hears why it failed.
+    let n = h.1.load(Relaxed);
+    *s.asked.lock() = Some("words".into());
+    crate::engine::finder(&s, &h);
+    assert_eq!(h.1.load(Relaxed), n + 1);
+    assert_eq!(s.answer.lock().take().unwrap().err().unwrap(), "cut off");
+}
+
+/// Files in memory, and what was saved in what order.
+#[derive(Default)]
+struct Disk(std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>, std::sync::Mutex<Vec<String>>, usize);
+impl crate::Host for Disk {
+    type File = NoFile;
+    fn list(&self) -> Vec<String> { (0..self.2).map(|i| format!("{i}.m4b")).collect() }
+    fn open(&self, _: &str) -> Option<NoFile> { Some(NoFile) }
+    fn load(&self, k: &str) -> Option<Vec<u8>> { self.0.lock().unwrap().get(k).cloned() }
+    fn save(&self, k: &str, b: &[u8]) -> bool {
+        self.0.lock().unwrap().insert(k.into(), b.to_vec());
+        self.1.lock().unwrap().push(k.into());
+        true
+    }
+    fn micros(&self) -> u64 { 0 }
+    fn random(&self) -> u64 { 4 }
+    fn fetch(&self, _: &str, _: usize) -> Result<Vec<u8>, String> { Err("no".into()) }
+    fn rest(&self) {}
+}
+#[test]
+fn damaged_places_come_back_from_the_copy() {
+    use crate::{shelf::*, Host};
+    let place = |at| Place { name: "a.m4b".into(), at, length: 900, rate: 44100, speed: 100, done: false, turn: 1 };
+    let (old, new) = (write_places(&[place(5)]), write_places(&[place(7)]));
+    let d = Disk::default();
+    d.save(PLACES, &old);
+    assert_eq!(load_places(&d), [place(5)]);
+    // Damaged in every possible place it could be cut, and by one bad byte.
+    for cut in 0..new.len() {
+        d.save(PLACES, &new[..cut]);
+        assert_eq!(load_places(&d), [place(5)], "cut at {cut}");
+        assert_eq!(d.load("places.bad").unwrap(), &new[..cut]);
+    }
+    // The power went between the last two steps of a save.
+    d.0.lock().unwrap().remove(PLACES);
+    d.save("places.txt.new", &new);
+    assert_eq!(load_places(&d), [place(7)]);
+    d.save("places.txt.new", &new[..9]);
+    assert_eq!(load_places(&d), [place(5)]);
+    assert_eq!(load_places(&Disk::default()), []);
+}
+#[test]
+fn places_are_saved_during_a_long_scan() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let (d, s) = (Disk(Default::default(), Default::default(), 3000), crate::engine::Shared::new());
+    std::thread::scope(|t| {
+        t.spawn(|| while !s.scanned.load(Relaxed) { crate::engine::librarian(&s, &d); });
+        while s.cards.lock().len() < 5 { std::thread::yield_now() }
+        *s.places.lock() = Some(b"here".to_vec());
+    });
+    let order = d.1.lock().unwrap();
+    let at = order.iter().position(|k| k == "places.txt").unwrap();
+    assert!(at < 2990, "saved after {at} books");
+}
+#[test]
+fn waiting_for_a_lock_naps() {
+    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static NAPS: AtomicU32 = AtomicU32::new(0);
+    crate::engine::NAP.call_once(|| || { NAPS.fetch_add(1, Relaxed); std::thread::yield_now() });
+    let s = crate::engine::Shared::new();
+    std::thread::scope(|t| {
+        let held = s.cards.lock();
+        let w = t.spawn(|| s.cards.lock().len());
+        while NAPS.load(Relaxed) == 0 { std::thread::yield_now() }
+        drop(held);
+        assert_eq!(w.join().unwrap(), 0);
+    });
+}

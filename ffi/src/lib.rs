@@ -35,10 +35,11 @@ extern "C" {
     fn hw_micros() -> u64;
     fn hw_random() -> u64;
     fn hw_rest(ms: c_int);
+    fn hw_nap();
     fn hw_listen() -> c_int;
     fn hw_accept(fd: c_int) -> c_int;
     fn hw_ready(fds: *const c_int, n: c_int, ms: c_int) -> u32;
-    fn hw_fetch(url: *const c_char, buf: *mut u8, max: usize) -> isize;
+    fn hw_fetch(url: *const c_char, buf: *mut u8, max: usize, why: *mut u8, why_max: usize) -> isize;
 }
 
 struct CAlloc;
@@ -148,13 +149,17 @@ impl Host for Switch {
     fn random(&self) -> u64 {
         unsafe { hw_random() }
     }
-    fn fetch(&self, url: &str, max: usize) -> Option<Vec<u8>> {
-        let url = CString::new(url).ok()?;
+    fn fetch(&self, url: &str, max: usize) -> Result<Vec<u8>, String> {
+        let url = CString::new(url).map_err(|_| "bad address")?;
+        let mut why = [0u8; 256];
         let mut b = vec![0; max];
-        let n = unsafe { hw_fetch(url.as_ptr(), b.as_mut_ptr(), max) };
-        b.truncate(usize::try_from(n).ok()?);
+        let n = unsafe { hw_fetch(url.as_ptr(), b.as_mut_ptr(), max, why.as_mut_ptr(), why.len()) };
+        let Ok(n) = usize::try_from(n) else {
+            return Err(CStr::from_bytes_until_nul(&why).map(|w| w.to_string_lossy().into_owned()).unwrap_or_default());
+        };
+        b.truncate(n);
         b.shrink_to_fit();
-        Some(b)
+        Ok(b)
     }
     fn rest(&self) {
         unsafe { hw_rest(50) }
@@ -286,6 +291,7 @@ pub struct View {
 
 #[no_mangle]
 pub extern "C" fn marlow_new() -> *mut Marlow {
+    NAP.call_once(|| || unsafe { hw_nap() });
     let shared = Shared::new();
     let app = App::new(&Switch, &shared);
     Box::into_raw(Box::new(Marlow { shared, app, deck: Deck::default(), title: CString::default(), words: CString::default(), patches: vec![] }))

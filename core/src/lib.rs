@@ -37,7 +37,8 @@ pub trait Host: Sync {
     fn micros(&self) -> u64;
     fn random(&self) -> u64;
     /// Gets a web page over HTTPS; None if offline, refused or over `max` bytes.
-    fn fetch(&self, url: &str, max: usize) -> Option<Vec<u8>>;
+    /// Err says why, in a few words.
+    fn fetch(&self, url: &str, max: usize) -> Result<Vec<u8>, String>;
     /// Waits a little.
     fn rest(&self);
 }

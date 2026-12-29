@@ -3,9 +3,12 @@
 #include <arpa/inet.h>
 #include <curl/curl.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,8 +17,10 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <time.h>
 #include <unistd.h>
 
+#define VERSION "0.1.0, test 3"
 #define BOOKS "sdmc:/audiobooks"
 
 typedef struct Marlow Marlow;
@@ -74,6 +79,7 @@ void hw_list(void (*each)(void *, const char *), void *to) {
 }
 u64 hw_micros(void) { return armTicksToNs(armGetSystemTick()) / 1000; }
 u64 hw_random(void) { return randomGet64(); }
+void hw_nap(void) { svcSleepThread(200000); } // lets any other thread run
 void hw_rest(int ms) { svcSleepThread(ms * 1000000ll); }
 
 int hw_listen(void) {
@@ -119,10 +125,95 @@ static int page_wait(void *a, curl_off_t b, curl_off_t c, curl_off_t d, curl_off
     (void)a; (void)b; (void)c; (void)d; (void)e;
     return atomic_load(&quit); // closing the app doesn't wait for the internet
 }
-ssize_t hw_fetch(const char *url, u8 *buf, size_t max) {
+
+// What happened online, for finding faults: internet.log, started afresh each
+// time Marlow opens. Only the finder thread writes it.
+#define NET_LOG "sdmc:/switch/marlow/internet.log"
+static void note(const char *fmt, ...) {
+    static bool begun;
+    static int lines;
+    if (lines++ > 2000) return;
+    FILE *f = fopen(NET_LOG, begun ? "a" : "w");
+    if (!f) return;
+    if (!begun) {
+        u32 v = hosversionGet();
+        fprintf(f, "Marlow " VERSION ", system %u.%u.%u, clock %lld\n", HOSVER_MAJOR(v), HOSVER_MINOR(v), HOSVER_MICRO(v), (long long)time(NULL));
+    }
+    begun = true;
+    va_list a;
+    va_start(a, fmt);
+    vfprintf(f, fmt, a);
+    va_end(a);
+    fclose(f);
+}
+// curl's own remarks, but not headers or contents.
+static int remark(CURL *c, curl_infotype t, char *b, size_t n, void *arg) {
+    (void)c; (void)arg;
+    if (t == CURLINFO_TEXT) note("  %.*s%s", (int)n, b, n && b[n - 1] == '\n' ? "" : "\n");
+    return 0;
+}
+// After the first failure: the same connection one step at a time, with the
+// system's own error for each step, which curl doesn't pass on.
+static void probe(void) {
+    static bool done;
+    if (done) return;
+    done = true;
+    static const char host[] = "api.audible.com";
+    u32 ip = 0;
+    Result r = nifmGetCurrentIpAddress(&ip);
+    note("probe: own address 0x%x %s\n", r, ip ? "yes" : "none");
+    struct addrinfo want = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *ai = NULL;
+    int e = getaddrinfo(host, "443", &want, &ai);
+    note("probe: name lookup %d %s\n", e, e ? gai_strerror(e) : "ok");
+    if (e || !ai) return;
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    struct timeval t = {.tv_sec = 10};
+    if (s >= 0) {
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t);
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof t);
+    }
+    e = s < 0 ? -1 : connect(s, ai->ai_addr, ai->ai_addrlen);
+    note("probe: connect %d errno %d system 0x%x\n", e, e ? errno : 0, e ? socketGetLastResult() : 0);
+    freeaddrinfo(ai);
+    if (e == 0) {
+        SslContext x;
+        SslConnection c;
+        r = sslCreateContext(&x, SslVersion_Auto);
+        note("probe: context 0x%x\n", r);
+        if (R_SUCCEEDED(r)) {
+            r = sslContextCreateConnection(&x, &c);
+            note("probe: connection 0x%x\n", r);
+            if (R_SUCCEEDED(r)) {
+                note("probe: keep socket 0x%x\n", sslConnectionSetOption(&c, SslOptionType_DoNotCloseSocket, true));
+                errno = 0;
+                int d = socketSslConnectionSetSocketDescriptor(&c, s);
+                note("probe: socket %d errno %d system 0x%x\n", d, errno, socketGetLastResult());
+                note("probe: host name 0x%x\n", sslConnectionSetHostName(&c, host, strlen(host)));
+                note("probe: verify 0x%x\n", sslConnectionSetVerifyOption(&c, SslVerifyOption_PeerCa | SslVerifyOption_HostName | SslVerifyOption_DateCheck));
+                note("probe: timeout 0x%x\n", sslConnectionSetIoTimeout(&c, 10000));
+                static u8 certs[16384];
+                u32 n = 0, total = 0;
+                r = sslConnectionDoHandshake(&c, &n, &total, certs, sizeof certs);
+                note("probe: handshake 0x%x (%u-%u), certificate 0x%x\n", r, 2000 + R_MODULE(r), R_DESCRIPTION(r), sslConnectionGetVerifyCertError(&c));
+                sslConnectionClose(&c);
+                if (d >= 0 && d != s) close(d);
+            }
+            sslContextClose(&x);
+        }
+    }
+    if (s >= 0) close(s);
+    note("probe: end\n");
+}
+
+ssize_t hw_fetch(const char *url, u8 *buf, size_t max, char *why, size_t why_max) {
     CURL *c = curl_easy_init();
-    if (!c) return -1;
+    if (!c) {
+        snprintf(why, why_max, "out of memory");
+        return -1;
+    }
     Page p = {buf, 0, max};
+    char error[CURL_ERROR_SIZE] = {0};
+    note("fetch %.*s\n", (int)strcspn(url, "?"), url);
     curl_easy_setopt(c, CURLOPT_URL, url);
     curl_easy_setopt(c, CURLOPT_PROTOCOLS, (long)CURLPROTO_HTTPS);
     curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, (long)CURLPROTO_HTTPS);
@@ -136,9 +227,31 @@ ssize_t hw_fetch(const char *url, u8 *buf, size_t max) {
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &p);
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, page_wait);
+    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, error);
+    curl_easy_setopt(c, CURLOPT_VERBOSE, 1L);
+    curl_easy_setopt(c, CURLOPT_DEBUGFUNCTION, remark);
     CURLcode r = curl_easy_perform(c);
+    long http = 0;
+    double name = 0, link = 0, secure = 0, all = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http);
+    curl_easy_getinfo(c, CURLINFO_NAMELOOKUP_TIME, &name);
+    curl_easy_getinfo(c, CURLINFO_CONNECT_TIME, &link);
+    curl_easy_getinfo(c, CURLINFO_APPCONNECT_TIME, &secure);
+    curl_easy_getinfo(c, CURLINFO_TOTAL_TIME, &all);
     curl_easy_cleanup(c);
-    return r == CURLE_OK ? (ssize_t)p.n : -1;
+    note("result %d %s, %s; http %ld, %u bytes; seconds: name %.2f connect %.2f secure %.2f all %.2f\n",
+         r, curl_easy_strerror(r), error, http, (unsigned)p.n, name, link, secure, all);
+    if (r == CURLE_OK) return (ssize_t)p.n;
+    if (r == CURLE_PEER_FAILED_VERIFICATION || r == CURLE_SSL_CERTPROBLEM) {
+        // Nearly always the clock: with Nintendo's servers blocked it never sets itself.
+        time_t now = time(NULL);
+        char day[40] = "unknown";
+        struct tm *t = localtime(&now);
+        if (t) strftime(day, sizeof day, "%B %d, %Y", t);
+        snprintf(why, why_max, "the secure connection was refused. The Switch's date is %s; if that's wrong, set it in System Settings", day);
+    } else snprintf(why, why_max, "%s (%d)", error[0] ? error : curl_easy_strerror(r), r);
+    if (!atomic_load(&quit)) probe();
+    return -1;
 }
 
 // ---- threads
