@@ -1,0 +1,9 @@
+[package]
+name = "marlow-pc"
+version = "0.1.0"
+license = "GPL-3.0-only"
+edition = "2021"
+
+[dependencies]
+aac = { path = "../aac" }
+marlow-core = { path = "../core" }

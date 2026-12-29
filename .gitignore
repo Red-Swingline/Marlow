@@ -1,0 +1,6 @@
+target/
+switch/build/
+*.nro
+*.nacp
+*.elf
+*.map

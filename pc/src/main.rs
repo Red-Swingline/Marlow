@@ -1,0 +1,187 @@
+//! Desktop tools for the player. `check BOOK.m4b` compares our sound with
+//! ffmpeg's, packet by packet. `jump` checks that starting anywhere gives the
+//! same sound as playing up to there. `break` opens damaged copies.
+//! `serve FOLDER` runs the upload page on port 18734 with PIN 123456.
+use marlow_core::{m4b::Book, player::Player, web::*, Source};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::time::Instant;
+
+struct Disk(std::fs::File);
+impl Source for Disk {
+    fn len(&mut self) -> u64 {
+        self.0.metadata().map_or(0, |m| m.len())
+    }
+    fn read_at(&mut self, at: u64, buf: &mut [u8]) -> bool {
+        self.0.seek(SeekFrom::Start(at)).is_ok() && self.0.read_exact(buf).is_ok()
+    }
+}
+
+fn jump(path: &str) {
+    let open = || Disk(std::fs::File::open(path).unwrap());
+    let mut a = Player::new(Book::open(&mut open()).unwrap(), open()).unwrap();
+    let mut b = Player::new(Book::open(&mut open()).unwrap(), open()).unwrap();
+    let (mut x, mut y) = (vec![0i16; 9600], vec![0i16; 9600]);
+    let len = a.book.length();
+    let (mut worst, mut slow) = (0, 0f64);
+    let mut r = 12345u64;
+    for i in 0..300 {
+        r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let at = if i % 3 == 0 { a.book.chapters[(r >> 33) as usize % a.book.chapters.len()].start } else { (r >> 20) % (len - 200_000) };
+        // One starts right there; the other starts 40 packets early and plays up to it.
+        let t = Instant::now();
+        a.seek(at);
+        slow = slow.max(t.elapsed().as_secs_f64());
+        assert!(a.at() == at, "{} {at}", a.at());
+        let early = at.saturating_sub(40 * 1024) / 147 * 147 + at % 147; // same resampling phase
+        let early = if early > at { at } else { early };
+        b.seek(early);
+        let mut skip = vec![0i16; ((at - early) / 147 * 160 * 2) as usize];
+        b.render(&mut skip);
+        a.render(&mut x);
+        b.render(&mut y);
+        worst = worst.max(x.iter().zip(&y).map(|(p, q)| (*p as i32 - *q as i32).abs()).max().unwrap());
+    }
+    a.seek(len - 1000);
+    a.render(&mut x);
+    assert!(a.ended && a.faults == 0 && b.faults == 0);
+    println!("  300 jumps: sound differs by at most {worst} of 32768, slowest {:.1} ms", slow * 1e3);
+}
+
+struct Bytes(Vec<u8>);
+impl Source for Bytes {
+    fn len(&mut self) -> u64 { self.0.len() as u64 }
+    fn read_at(&mut self, at: u64, buf: &mut [u8]) -> bool {
+        let Some(s) = self.0.get(at as usize..).and_then(|s| s.get(..buf.len())) else { return false };
+        buf.copy_from_slice(s);
+        true
+    }
+}
+
+/// Header and index of a real book, with a little sound, then damaged.
+fn smash(path: &str) {
+    let whole = std::fs::read(path).unwrap();
+    let mdat = 36;
+    let moov = mdat + u32::from_be_bytes(whole[mdat..mdat + 4].try_into().unwrap()) as usize;
+    let mut small = whole[..mdat].to_vec();
+    small.extend(200_000u32.to_be_bytes());
+    small.extend(&whole[mdat + 4..mdat + 200_000]);
+    small.extend(&whole[moov..]);
+    // Skip over the big tables so most damage lands on the structure.
+    let mut spots: Vec<usize> = (200_036..small.len() - 4)
+        .filter(|&i| small[i..i + 4].iter().all(|c| c.is_ascii_alphanumeric() || *c == 0xa9)).collect();
+    spots.dedup_by(|a, b| *a < *b + 4);
+    let t = Instant::now();
+    let (mut n, mut opened, mut slow) = (0, 0, 0f64);
+    let mut r = 99u64;
+    let mut rnd = |m: usize| { r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (r >> 33) as usize % m };
+    while t.elapsed().as_secs() < 40 {
+        let mut b = Bytes(small.clone());
+        for _ in 0..1 + rnd(4) {
+            let i = (spots[rnd(spots.len())] + rnd(48)).saturating_sub(8).min(b.0.len() - 1);
+            b.0[i] = [0, 1, 127, 128, 255, rnd(256) as u8][rnd(6)];
+        }
+        if rnd(5) == 0 { let l = rnd(b.0.len()); b.0.truncate(l) }
+        n += 1;
+        let one = Instant::now();
+        if let Ok(book) = Book::open(&mut b) {
+            opened += 1;
+            let len = book.length();
+            if let Ok(mut p) = Player::new(book, b) {
+                let mut out = [0i16; 4096];
+                for at in [0, len / 2, len.saturating_sub(1), u64::MAX] { p.seek(at); p.render(&mut out); }
+            }
+        }
+        slow = slow.max(one.elapsed().as_secs_f64());
+    }
+    println!("  {n} damaged copies, {opened} still opened, none crashed, slowest {:.0} ms", slow * 1e3);
+}
+
+struct Tcp(std::net::TcpStream);
+impl Conn for Tcp {
+    fn read(&mut self, b: &mut [u8]) -> usize { self.0.read(b).unwrap_or(0) }
+    fn write(&mut self, b: &[u8]) -> bool { self.0.write_all(b).is_ok() }
+}
+struct Folder(std::path::PathBuf);
+impl Store for Folder {
+    fn size(&mut self, n: &str) -> Option<u64> { std::fs::metadata(self.0.join(n)).ok().map(|m| m.len()) }
+    fn free(&mut self) -> u64 { 1 << 40 }
+    fn append(&mut self, n: &str, d: &[u8]) -> bool {
+        std::fs::OpenOptions::new().append(true).create(true).open(self.0.join(n)).and_then(|mut f| f.write_all(d)).is_ok()
+    }
+    fn finish(&mut self, p: &str, n: &str) -> Result<(), &'static str> {
+        let from = self.0.join(p);
+        if Book::open(&mut Disk(std::fs::File::open(&from).unwrap())).is_err() {
+            let _ = std::fs::remove_file(from);
+            return Err("This isn't an audiobook we can play.");
+        }
+        std::fs::rename(from, self.0.join(n)).map_err(|_| "Couldn't save it.")
+    }
+}
+fn serve(folder: &str) {
+    let l = std::net::TcpListener::bind("127.0.0.1:18734").unwrap();
+    let mut s = Server::new("123456".into());
+    let mut buf = vec![0; 1 << 20];
+    for c in l.incoming().flatten() {
+        let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        s.handle(&mut Tcp(c), &mut Folder(folder.into()), &mut buf);
+    }
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let [cmd, path] = &a[..] else { return eprintln!("marlow-pc info|check BOOK.m4b") };
+    match &cmd[..] {
+        "serve" => return serve(path),
+        "jump" => return jump(path),
+        "break" => return smash(path),
+        _ => {}
+    }
+    let mut src = Disk(std::fs::File::open(path).unwrap());
+    let t = Instant::now();
+    let book = Book::open(&mut src).unwrap();
+    println!(
+        "{} / {}: {:.2} h, {} chapters, cover {} KB, opened in {:.0} ms",
+        book.title, book.author, book.length() as f64 / book.rate as f64 / 3600.0, book.chapters.len(),
+        book.cover().map_or(0, |c| c.len() / 1000), t.elapsed().as_secs_f64() * 1e3
+    );
+    if cmd == "info" {
+        for c in &book.chapters {
+            println!("{:10.2} {}", c.start as f64 / book.rate as f64, c.title);
+        }
+        return;
+    }
+    let mut ff = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-flags2", "+skip_manual", "-i", path, "-map", "0:a:0", "-f", "f32le", "-"])
+        .stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut theirs = BufReader::with_capacity(1 << 20, ff.stdout.take().unwrap());
+    let mut dec = aac::Decoder::new(&book.config).unwrap();
+    let mut c = book.seek(0).unwrap();
+    let (mut raw, mut pkt) = (vec![0u8; 1024 * 4 * dec.channels], vec![]);
+    let (mut sig, mut err, mut bad, mut failed, mut n, mut worst) = (0f64, 0f64, 0, 0, 0, 0f64);
+    let mut spent = 0f64;
+    while let Some((at, size)) = book.next(&mut c) {
+        pkt.resize(size, 0);
+        assert!(src.read_at(at, &mut pkt));
+        let t = Instant::now();
+        let ch = dec.channels;
+        let (r, l, rr) = dec.decode(&pkt);
+        spent += t.elapsed().as_secs_f64();
+        failed += r.is_err() as usize;
+        if theirs.read_exact(&mut raw).is_err() { println!("ffmpeg ended at packet {n}"); break; }
+        let (mut s, mut e) = (0f64, 0f64);
+        for (i, x) in raw.chunks_exact(4).enumerate() {
+            let x = f32::from_le_bytes(x.try_into().unwrap()) as f64;
+            let y = if i % ch == 0 { l[i / ch] } else { rr[i / ch] } as f64;
+            s += x * x;
+            e += (x - y) * (x - y);
+        }
+        sig += s; err += e; n += 1;
+        let rms = (e / (1024 * ch) as f64).sqrt();
+        worst = worst.max(rms);
+        bad += (rms > 1.0 / 32768.0) as usize;
+    }
+    println!(
+        "  {n} packets, {failed} failed, {bad} differ by more than one 16-bit step, worst rms {worst:.2e}, SNR {:.1} dB, decoding {:.0}x real time",
+        10.0 * (sig / err.max(1e-30)).log10(), n as f64 * 1024.0 / book.rate as f64 / spent
+    );
+}
