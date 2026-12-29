@@ -9,6 +9,7 @@ use core::sync::atomic::Ordering::Relaxed;
 use marlow_core::{
     draw::{Batch, Vertex},
     engine::*,
+    feed::Feed,
     m4b::{Book, Error},
     ui::{App, Input},
     web::{Conn, Store},
@@ -251,7 +252,7 @@ impl Drop for Web {
 pub struct Marlow {
     shared: Shared,
     app: App,
-    deck: Deck<Switch>,
+    deck: Deck,
     title: CString,
     words: CString,
     patches: Vec<PatchView>,
@@ -375,19 +376,21 @@ pub unsafe extern "C" fn marlow_wake(m: *mut Marlow) {
 /// Sound thread only; `out` holds `frames * 2` samples.
 #[no_mangle]
 pub unsafe extern "C" fn marlow_sound(m: *mut Marlow, out: *mut i16, frames: usize) {
-    (*m).deck.fill(&(*m).shared, &Switch, core::slice::from_raw_parts_mut(out, frames * 2));
+    (*m).deck.fill(&(*m).shared, core::slice::from_raw_parts_mut(out, frames * 2));
 }
 
-/// The other threads: 0 the librarian, 1 the finder, 2 uploads.
+/// The other threads: 0 the librarian, 1 the finder, 2 uploads, 3 the feeder.
 /// # Safety
 /// `m` must outlive the thread.
 #[no_mangle]
 pub unsafe extern "C" fn marlow_work(m: *mut Marlow, which: u32) {
     let s = &(*m).shared;
+    let mut feed = Feed::default();
     while !s.quit.load(Relaxed) {
         let more = match which {
             0 => librarian(s, &Switch),
             1 => finder(s, &Switch),
+            3 => feed.step(s, &Switch),
             _ => {
                 if s.web_on.load(Relaxed) {
                     let l = hw_listen();
@@ -399,7 +402,7 @@ pub unsafe extern "C" fn marlow_work(m: *mut Marlow, which: u32) {
             }
         };
         if !more {
-            hw_rest(50);
+            hw_rest(if which == 3 { 20 } else { 50 });
         }
     }
 }

@@ -2,7 +2,7 @@
 //! without waiting for real time. `marlow monkey FOLDER SEED`: presses
 //! everything at random.
 use crate::Pc;
-use marlow_core::{engine::*, ui::*, Host};
+use marlow_core::{engine::*, feed::{Feed, FULL}, player::Player, shelf, ui::*, Host};
 use std::sync::atomic::Ordering::Relaxed;
 
 pub fn drill(host: &Pc) {
@@ -10,15 +10,17 @@ pub fn drill(host: &Pc) {
     names.sort();
     let lib = Shared::new();
     librarian(&lib, host); // makes the index some MP3s need
-    for name in names {
+    for name in &names {
         let s = Shared::new();
-        let mut d: Deck<Pc> = Deck::default();
+        let (mut d, mut feed) = (Deck::default(), Feed::<Pc>::default());
+        let feeding = std::cell::Cell::new(true);
         let mut buf = vec![0i16; 4096];
         // Plays up to `most` seconds, or until it stops; returns seconds and the loudest sample of the last 0.2 s.
         let mut run = |s: &Shared, most: f64| {
             let (mut n, mut tail) = (0, std::collections::VecDeque::new());
             while (n as f64) < most * 48000.0 {
-                d.fill(s, host, &mut buf);
+                while feeding.get() && feed.step(s, host) {}
+                d.fill(s, &mut buf);
                 n += 2048;
                 tail.push_back(buf.iter().map(|x| x.unsigned_abs()).max().unwrap());
                 if tail.len() > 5 { tail.pop_front(); }
@@ -27,13 +29,32 @@ pub fn drill(host: &Pc) {
             (n as f64 / 48000.0, *tail.back().unwrap())
         };
         let secs = |s: &Shared, r: u32| s.at.load(Relaxed) as f64 / r as f64;
-        s.open(&name, 0);
+        s.open(name, 0);
         s.play.store(true, Relaxed);
         run(&s, 10.0);
         let now = s.now().unwrap();
         let r = now.rate;
         let near = |got: f64, want: f64, by: f64, what: &str| assert!((got - want).abs() <= by, "{name}: {what}: {got} not {want}");
         near(secs(&s, r), 10.0, 0.1, "plays at 1x");
+        // A card that says nothing for 7 seconds at a time is not heard.
+        for _ in 0..3 {
+            feeding.set(false);
+            run(&s, 7.0);
+            feeding.set(true);
+            run(&s, 0.05);
+        }
+        near(secs(&s, r), 31.2, 0.4, "plays through a slow card");
+        assert_eq!(s.dry.load(Relaxed), 0);
+        // A far longer one is: silence, then on from the same place.
+        feeding.set(false);
+        run(&s, 40.0);
+        assert_eq!(s.dry.load(Relaxed), 1);
+        feeding.set(true);
+        let was = secs(&s, r);
+        assert!(was < 31.4 + (FULL / 48000) as f64 + 0.3);
+        run(&s, 1.0);
+        near(secs(&s, r), was + 1.0, 0.2, "carries on");
+        s.go(10 * r as u64);
         s.speed.store(200, Relaxed);
         run(&s, 60.0);
         near(secs(&s, r), 130.0, 0.6, "plays at 2x");
@@ -63,13 +84,92 @@ pub fn drill(host: &Pc) {
         s.play.store(true, Relaxed);
         run(&s, 1.0);
         assert!(!s.ended.load(Relaxed));
-        let open = || std::fs::read_dir("/proc/self/fd").unwrap().flatten().filter_map(|f| std::fs::read_link(f.path()).ok()).filter(|p| p.ends_with(&name)).count();
-        assert!(open() == 1);
+        let open = || std::fs::read_dir("/proc/self/fd").unwrap().flatten().filter_map(|f| std::fs::read_link(f.path()).ok()).filter(|p| p.ends_with(name)).count();
+        assert!(open() == 1 && s.dry.load(Relaxed) == 1);
         s.erase("not a book.m4b", true);
         run(&s, 0.01);
         assert!(open() == 0 && s.now().is_none(), "still open");
         println!("  ok {name}");
     }
+    let good: Vec<_> = names.iter().cloned().collect();
+    races(host, &good);
+}
+
+/// Opens books and jumps at random while the feeder and the sound thread run,
+/// then checks that what plays is exactly the place asked for last.
+fn races(host: &Pc, names: &[String]) {
+    let s = Shared::new();
+    let deck = std::sync::Mutex::new(Deck::default());
+    let mut own: Vec<_> = names.iter().map(|n| {
+        let mut f = host.open(n).unwrap();
+        Player::new(shelf::open(host, n, &mut f).unwrap(), f).unwrap()
+    }).collect();
+    let mut r = 0x9e3779b97f4a7c15u64;
+    let mut rnd = |n: u64| { r ^= r << 13; r ^= r >> 7; r ^= r << 17; (r >> 20) % n };
+    let start = std::time::Instant::now();
+    let mut rounds = 0;
+    std::thread::scope(|t| {
+        t.spawn(|| {
+            let mut f = Feed::<Pc>::default();
+            while !s.quit.load(Relaxed) {
+                if !f.step(&s, host) { std::thread::sleep(std::time::Duration::from_micros(200)) }
+            }
+        });
+        t.spawn(|| {
+            let mut buf = vec![0i16; 4096];
+            while !s.quit.load(Relaxed) {
+                deck.lock().unwrap().fill(&s, &mut buf);
+                std::thread::yield_now();
+            }
+        });
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut b = 0;
+            while start.elapsed().as_secs() < 12 {
+                let mut to = 0;
+                for i in 0..1 + rnd(5) {
+                    s.play.store(rnd(2) == 0, Relaxed);
+                    if i == 0 || rnd(3) == 0 {
+                        b = rnd(own.len() as u64) as usize;
+                        to = rnd(own[b].book.length() - 200_000);
+                        s.open(&names[b], to);
+                    } else {
+                        s.nudge(rnd(90) as i64 - 45);
+                    }
+                    if rnd(2) == 0 {
+                        to = rnd(own[b].book.length() - 200_000);
+                        s.play.store(false, Relaxed);
+                        s.go(to);
+                    } else {
+                        s.play.store(false, Relaxed);
+                        to = rnd(own[b].book.length() - 200_000);
+                        s.open(&names[b], to);
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros([0, 50, 3000, 20000][rnd(4) as usize]));
+                }
+                let began = std::time::Instant::now();
+                let mut buf = vec![0i16; 4096];
+                let mut d = deck.lock().unwrap();
+                s.play.store(true, Relaxed);
+                loop {
+                    let open = s.now().is_some(); // or else a jump may still be waiting for it
+                    d.fill(&s, &mut buf);
+                    if open && s.at.load(Relaxed) > to { break }
+                    assert!(began.elapsed().as_secs() < 5, "never starts");
+                }
+                s.play.store(false, Relaxed);
+                assert_eq!(s.now().unwrap().name, names[b]);
+                let mut want = vec![0f32; 4096];
+                own[b].seek(to);
+                own[b].render(&mut want);
+                let far = buf.iter().zip(&want).skip(3000).map(|(a, w)| (*a as i32 - (*w * 32767.0) as i32).abs()).max().unwrap();
+                assert!(far <= 1, "round {rounds}: wrong sound in {} at {to}: {far}", names[b]);
+                rounds += 1;
+            }
+        }));
+        s.quit.store(true, Relaxed);
+        if let Err(e) = done { std::panic::resume_unwind(e) }
+    });
+    println!("  ok races, {rounds} rounds");
 }
 
 pub fn monkey(real: &Pc, seed: u64) {
@@ -85,13 +185,27 @@ pub fn monkey(real: &Pc, seed: u64) {
     let mut deleted = 0;
     let s = Shared::new();
     let mut app = App::new(host, &s);
-    let mut d: Deck<Pc> = Deck::default();
+    let mut d = Deck::default();
     let mut buf = vec![0i16; 4096];
     let mut r = seed.wrapping_mul(0x9e3779b97f4a7c15) | 1;
     let mut rnd = |n: u64| { r ^= r << 13; r ^= r >> 7; r ^= r << 17; (r >> 20) % n };
     let start = std::time::Instant::now();
     let (mut frames, mut seen, mut touch) = (0u64, std::collections::HashMap::new(), None);
     let mut held = 0;
+    std::thread::scope(|t| {
+        let s = &s;
+        t.spawn(move || {
+            let mut f = Feed::<Pc>::default();
+            while !s.quit.load(Relaxed) {
+                if !f.step(s, host) { std::thread::sleep(std::time::Duration::from_micros(300)) }
+            }
+        });
+        // Lets the feeder go home even if something here fails.
+        struct Bye<'a>(&'a Shared);
+        impl Drop for Bye<'_> {
+            fn drop(&mut self) { self.0.quit.store(true, Relaxed) }
+        }
+        let _bye = Bye(s);
     while start.elapsed().as_secs() < 25 {
         held = match rnd(5) { 0 | 1 => 1 << rnd(14), 2 => held, _ => 0 };
         if held & PLUS != 0 { held = 0 }
@@ -105,7 +219,7 @@ pub fn monkey(real: &Pc, seed: u64) {
         if let Some((_, w)) = app.ask.take() {
             app.typed(&s, [None, Some(String::new()), Some("日本語 “x” 🎧".into()), Some(w + &"long ".repeat(40))][rnd(4) as usize].clone());
         }
-        d.fill(&s, host, &mut buf);
+        d.fill(&s, &mut buf);
         if rnd(3) == 0 { librarian(&s, host); }
         if rnd(20) == 0 { finder(&s, host); }
         if s.erased.lock().is_some_and(|gone| gone) { deleted += 1 }
@@ -118,6 +232,7 @@ pub fn monkey(real: &Pc, seed: u64) {
         *seen.entry(format!("{:?}", app.screen)).or_insert(0) += 1;
         frames += 1;
     }
+    });
     app.close(&s, host);
     assert_eq!(std::fs::read_dir(&from).unwrap().count(), before, "a real file is gone");
     let b = host.load("places.txt").unwrap();

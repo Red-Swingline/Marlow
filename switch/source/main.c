@@ -426,12 +426,14 @@ int main(int argc, char **argv) {
     if (kind == AppletType_Application || kind == AppletType_SystemApplication)
         appletSetFocusHandlingMode(AppletFocusHandlingMode_NoSuspend); // keep playing behind the HOME menu
 
-    static Thread t[4];
-    bool run[4] = {0};
+    static Thread t[5];
+    bool run[5] = {0};
     run[0] = have_sound && begin(&t[0], sound_thread, NULL, 0x40000, 0x20, 1);
     run[1] = begin(&t[1], work_thread, (void *)0, 0x80000, 0x2D, 2);
     run[2] = have_curl && begin(&t[2], work_thread, (void *)1, 0x80000, 0x2E, 2);
     run[3] = have_net && begin(&t[3], work_thread, (void *)2, 0x80000, 0x2C, 2);
+    // Beside the sound thread, which may interrupt it at any time.
+    run[4] = begin(&t[4], work_thread, (void *)3, 0x80000, 0x28, 1);
 
     bool awake = false;
     u64 looked = 0;
@@ -482,7 +484,7 @@ int main(int argc, char **argv) {
     light(true);
     atomic_store(&quit, true);
     marlow_stop(app);
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 5; i++)
         if (run[i]) { threadWaitForExit(&t[i]); threadClose(&t[i]); }
     marlow_close(app);
     if (have_sound) { audoutStopAudioOut(); audoutExit(); }

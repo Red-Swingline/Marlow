@@ -5,6 +5,7 @@ extern crate alloc;
 
 pub mod draw;
 pub mod engine;
+pub mod feed;
 pub mod m4b;
 pub mod meta;
 pub mod mpeg;

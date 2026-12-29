@@ -3,7 +3,7 @@
 use alloc::{vec, vec::Vec};
 
 /// New sound per step, 15 ms at 48 kHz. Pieces are twice as long.
-const HOP: usize = 720;
+pub const HOP: usize = 720;
 /// How far a cut may move to find a good match, 10 ms.
 const REACH: usize = 480;
 

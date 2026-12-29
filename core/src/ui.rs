@@ -549,6 +549,7 @@ impl App {
             let new = (!same).then(|| all.clone());
             drop(all);
             if let Some(new) = new {
+                self.acts.clear(); // what was drawn may not be there any more
                 let first = self.cards.is_empty();
                 let keep = self.cards.get(self.focus).map(|c| c.name.clone());
                 self.cards = new;

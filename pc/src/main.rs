@@ -1,7 +1,7 @@
 //! Marlow on a PC: the same app in a window, for trying things out.
 //! `marlow FOLDER` runs it. `marlow --tour FOLDER OUT` drives it through its
 //! screens and saves pictures. Anything else goes to the tools.
-use marlow_core::{draw, engine::*, ui::*, web::Store, Host};
+use marlow_core::{draw, engine::*, feed::Feed, ui::*, web::Store, Host};
 use sdl2::{audio::*, event::Event, keyboard::Scancode as K, mouse::MouseButton, pixels::PixelFormatEnum, render::*, sys};
 use std::{
     io::Write,
@@ -75,23 +75,26 @@ impl Net for Web {
 
 struct Sound {
     s: Arc<Shared>,
-    host: Arc<Pc>,
-    deck: Deck<Pc>,
+    deck: Deck,
 }
 impl AudioCallback for Sound {
     type Channel = i16;
     fn callback(&mut self, out: &mut [i16]) {
-        self.deck.fill(&self.s, &*self.host, out);
+        self.deck.fill(&self.s, out);
     }
 }
 
 fn threads(s: &Arc<Shared>, host: &Arc<Pc>) -> Vec<std::thread::JoinHandle<()>> {
-    let go = |f: Box<dyn Fn(&Shared, &Pc) + Send>| {
+    let go = |mut f: Box<dyn FnMut(&Shared, &Pc) + Send>| {
         let (s, h) = (s.clone(), host.clone());
         std::thread::spawn(move || while !s.quit.load(Relaxed) { f(&s, &h) })
     };
     vec![
         go(Box::new(|s, h| if !librarian(s, h) { h.rest() })),
+        go(Box::new({
+            let mut f = Feed::default();
+            move |s, h| if !f.step(s, h) { h.rest() }
+        })),
         go(Box::new(|s, h| if !finder(s, h) { h.rest() })),
         go(Box::new(|s, h| {
             h.rest();
@@ -193,7 +196,7 @@ fn main() {
     let make = canvas.texture_creator();
     let mut show = Show { canvas, make: &make, textures: (0..32).map(|_| None).collect() };
     let spec = AudioSpecDesired { freq: Some(48_000), channels: Some(2), samples: Some(2048) };
-    let audio = sdl.audio().and_then(|x| x.open_playback(None, &spec, |_| Sound { s: s.clone(), host: host.clone(), deck: Deck::default() }));
+    let audio = sdl.audio().and_then(|x| x.open_playback(None, &spec, |_| Sound { s: s.clone(), deck: Deck::default() }));
     if let Ok(d) = &audio {
         d.resume();
     }

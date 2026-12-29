@@ -1,12 +1,14 @@
-//! The work behind the screen. Three threads share one `Shared`: the sound
-//! thread runs `Deck::fill`, the librarian reads books and saves places, and
-//! the web thread takes uploads. The screen only ever leaves notes for them.
+//! The work behind the screen. The threads share one `Shared`: the feeder reads
+//! and decodes the open book ahead of time (`Feed::step`), the sound thread runs
+//! `Deck::fill`, the librarian makes cards and saves places, the finder looks
+//! books up, and the web thread takes uploads. The screen only ever leaves notes for them.
 use crate::{
-    m4b::{Chapter, Error},
-    player::{Player, RATE},
+    feed::{Ask, Line, Tap},
+    m4b::Chapter,
+    player::RATE,
     meta::{self, Found},
     shelf::{self, Card, Looked},
-    stretch::Stretch,
+    stretch::{Stretch, HOP},
     web::{safe_name, Conn, Server, Store},
     Host, Source,
 };
@@ -26,7 +28,7 @@ impl RelaxStrategy for Nap {
         }
     }
 }
-type Mutex<T> = SpinMutex<T, Nap>;
+pub(crate) type Mutex<T> = SpinMutex<T, Nap>;
 
 /// The sleep timer's last seconds fade out.
 const FADE: i64 = 20 * RATE as i64;
@@ -45,14 +47,18 @@ pub struct Shared {
     go: AtomicU64,
     /// Time left in output samples, or NO_TIMER or CHAPTER_END.
     pub sleep: AtomicI64,
-    open: Mutex<Option<(String, u64)>>,
+    /// Between the feeder and the sound thread; also which book is open.
+    pub(crate) line: Mutex<Line>,
     /// Close the open book; false again once it is closed.
-    shut: AtomicBool,
+    pub(crate) shut: AtomicBool,
     // From the sound thread
     pub at: AtomicU64,
     pub ended: AtomicBool,
     pub slept: AtomicBool,
-    pub now: Mutex<Option<Arc<Now>>>,
+    /// Times the sound had to wait for the feeder, other than after a jump.
+    pub dry: AtomicU32,
+    /// The least sound that was ready while playing, in ms at normal speed.
+    pub least: AtomicU32,
     // The library
     pub cards: Mutex<Vec<Arc<Card>>>,
     pub scanned: AtomicBool,
@@ -111,23 +117,25 @@ impl Shared {
         let s = Shared::default();
         s.speed.store(100, Relaxed);
         s.sleep.store(NO_TIMER, Relaxed);
+        s.least.store(u32::MAX, Relaxed);
         s.look_again.store(true, Relaxed);
         s.online.store(true, Relaxed);
         s
     }
     pub fn open(&self, name: &str, at: u64) {
+        let mut q = self.line.lock();
+        q.ask(Ask::Open(name.into(), at));
         self.go.store(0, Relaxed);
         self.nudge.store(0, Relaxed);
         self.ended.store(false, Relaxed);
-        *self.now.lock() = None;
         self.at.store(at, Relaxed);
-        *self.open.lock() = Some((name.into(), at));
     }
     /// Deletes a book. It must not be the open one, unless `close`.
     pub fn erase(&self, name: &str, close: bool) {
         if close {
             self.play.store(false, Relaxed);
-            *self.open.lock() = None;
+            let mut q = self.line.lock();
+            q.ask(Ask::Shut);
             self.shut.store(true, Relaxed);
         }
         *self.erase.lock() = Some(name.into());
@@ -140,83 +148,76 @@ impl Shared {
         self.nudge.fetch_add(seconds, Relaxed);
     }
     pub fn now(&self) -> Option<Arc<Now>> {
-        self.now.lock().clone()
+        self.line.lock().now.clone()
     }
 }
 
 /// Owned by the sound thread.
-pub struct Deck<H: Host> {
-    player: Option<Player<H::File>>,
-    now: Option<Arc<Now>>,
+#[derive(Default)]
+pub struct Deck {
+    tap: Tap,
     stretch: Stretch,
     mix: Vec<f32>,
     /// Eases in and out so pausing doesn't click.
     level: f32,
-}
-impl<H: Host> Default for Deck<H> {
-    fn default() -> Self {
-        Deck { player: None, now: None, stretch: Stretch::default(), mix: Vec::new(), level: 0.0 }
-    }
+    /// Pairs to wait for before going on.
+    hold: usize,
 }
 
-impl<H: Host> Deck<H> {
-    /// Fills `out` with stereo pairs at 48 kHz. Never waits for the screen.
-    pub fn fill(&mut self, s: &Shared, host: &H, out: &mut [i16]) {
-        if s.shut.load(Relaxed) {
-            (self.player, self.now, self.level) = (None, None, 0.0);
-            self.stretch.reset();
-            *s.now.lock() = None;
-            s.shut.store(false, Relaxed);
+impl Deck {
+    /// The book's sample being heard.
+    fn heard(&self) -> u64 {
+        let rate = self.tap.now.as_ref().map_or(0, |n| n.rate) as u64;
+        self.tap.at().saturating_sub(self.stretch.behind() as u64 * rate / RATE as u64)
+    }
+    fn fresh(&mut self) {
+        self.stretch.reset();
+        (self.level, self.hold) = (0.0, 0);
+    }
+
+    /// Fills `out` with stereo pairs at 48 kHz. Never waits for the card.
+    pub fn fill(&mut self, s: &Shared, out: &mut [i16]) {
+        if self.tap.look(s) {
+            self.fresh();
         }
-        let new = s.open.try_lock().and_then(|mut o| o.take());
-        if let Some((name, at)) = new {
-            self.player = None; // give the memory back first
-            self.level = 0.0;
-            self.stretch.reset();
-            let p = host.open(&name).and_then(|mut f| {
-                let b = shelf::open(host, &name, &mut f);
-                if matches!(b, Err(Error::NeedsScan)) {
-                    // Its index is gone: have the librarian make the card again.
-                    host.save(&shelf::key(&name, f.len()), b"");
-                    s.cards.lock().retain(|c| c.name != name);
-                    s.look_again.store(true, Relaxed);
-                }
-                Player::new(b.ok()?, f).ok()
-            });
-            self.now = p.as_ref().map(|p| {
-                Arc::new(Now { name, rate: p.book.rate, length: p.book.length(), chapters: p.book.chapters.clone() })
-            });
-            self.player = p;
-            if let Some(p) = &mut self.player {
-                p.seek(at);
-            }
-            *s.now.lock() = self.now.clone();
-        }
-        let (Some(p), Some(now)) = (&mut self.player, &self.now) else { return out.fill(0) };
+        let Some(now) = self.tap.now.clone() else { return out.fill(0) };
         let rate = now.rate as u64;
-        let heard = |p: &Player<H::File>, st: &Stretch| p.at().saturating_sub(st.behind() as u64 * rate / RATE as u64);
 
         let go = s.go.swap(0, Relaxed);
         let nudge = s.nudge.swap(0, Relaxed);
         if go != 0 || nudge != 0 {
-            let from = if go != 0 { go - 1 } else { heard(p, &self.stretch) };
+            let from = if go != 0 { go - 1 } else { self.heard() };
             let to = (from as i64).saturating_add(nudge.saturating_mul(rate as i64)).clamp(0, now.length as i64 - 1);
-            p.seek(to as u64);
-            s.at.store(to as u64, Relaxed);
-            self.stretch.reset();
-            self.level = 0.0;
-            s.ended.store(false, Relaxed);
+            self.tap.jump(s, to as u64);
+            self.fresh();
         }
 
         let playing = s.play.load(Relaxed);
         if !playing && self.level == 0.0 {
-            s.at.store(heard(p, &self.stretch), Relaxed);
+            let at = self.heard();
+            self.tap.still(s, || s.at.store(at, Relaxed));
             return out.fill(0);
         }
-        self.mix.resize(out.len(), 0.0);
         let speed = s.speed.load(Relaxed).clamp(50, 300) as f32 / 100.0;
-        self.stretch.fill(speed, &mut self.mix, |b| p.render(b));
-        let at = heard(p, &self.stretch);
+        // Everything this call can take, so the sound never stops halfway.
+        let need = (((out.len() / 2 / HOP + 2) as f32 * speed) as usize + 9) * HOP;
+        let (ready, last) = self.tap.ready(s);
+        if self.level > 0.0 {
+            s.least.fetch_min((ready / (RATE as usize / 1000)) as u32, Relaxed);
+        }
+        if !last && ready < need.max(self.hold) {
+            if playing && self.level > 0.0 {
+                s.dry.fetch_add(1, Relaxed);
+                self.hold = RATE as usize; // one longer wait, not many short ones
+            }
+            self.level = 0.0;
+            return out.fill(0);
+        }
+        self.hold = 0;
+        self.mix.resize(out.len(), 0.0);
+        let tap = &mut self.tap;
+        self.stretch.fill(speed, &mut self.mix, |b| tap.read(s, b));
+        let at = self.heard();
         let frames = (out.len() / 2) as i64;
 
         let mut left = s.sleep.load(Relaxed);
@@ -239,26 +240,30 @@ impl<H: Host> Deck<H> {
         }
         if timed && playing {
             if left <= frames {
-                s.play.store(false, Relaxed);
-                s.sleep.store(NO_TIMER, Relaxed);
-                s.slept.store(true, Relaxed);
+                self.tap.still(s, || {
+                    s.play.store(false, Relaxed);
+                    s.sleep.store(NO_TIMER, Relaxed);
+                    s.slept.store(true, Relaxed);
+                });
                 self.level = 0.0;
                 if chapter {
-                    p.seek(now.chapter_end(now.chapter_at(s.at.load(Relaxed))).min(now.length - 1));
-                    self.stretch.reset();
+                    let end = now.chapter_end(now.chapter_at(s.at.load(Relaxed))).min(now.length - 1);
+                    self.tap.jump(s, end);
+                    return self.fresh();
                 }
             } else if !chapter {
                 // The screen may have changed the timer meanwhile; then its word stands.
                 let _ = s.sleep.compare_exchange(left, left - frames, Relaxed, Relaxed);
             }
         }
-        if p.ended && at + rate >= now.length.saturating_sub(rate) {
-            s.play.store(false, Relaxed);
-            s.ended.store(true, Relaxed);
-            s.at.store(now.length, Relaxed);
-            return;
-        }
-        s.at.store(heard(p, &self.stretch), Relaxed);
+        let done = self.tap.ended && at + rate >= now.length.saturating_sub(rate);
+        self.tap.still(s, || {
+            if done {
+                s.play.store(false, Relaxed);
+                s.ended.store(true, Relaxed);
+            }
+            s.at.store(if done { now.length } else { at }, Relaxed);
+        });
     }
 }
 
@@ -312,7 +317,7 @@ pub fn librarian<H: Host>(s: &Shared, host: &H) -> bool {
 
 /// Deletes a book and what Marlow kept about it, except its place.
 fn erase<H: Host>(s: &Shared, host: &H, name: &str) -> bool {
-    // The card can't delete an open file, so the sound thread closes it first.
+    // The card can't delete an open file, so the feeder closes it first.
     for _ in 0..40 {
         if !s.shut.load(Relaxed) {
             break;

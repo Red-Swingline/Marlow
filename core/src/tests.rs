@@ -405,3 +405,19 @@ fn deleting_takes_a_choice_and_only_that_book() {
     for k in [A, A, B, X] { press(k) } // it is safe to go on
     assert_eq!(deleted(&d).len(), 1);
 }
+
+#[test]
+fn a_tap_on_a_book_that_just_went_is_harmless() {
+    use crate::{engine::*, ui::*};
+    use core::sync::atomic::Ordering::Relaxed;
+    let (d, s) = (Disk(Default::default(), Default::default(), 3), Shared::new());
+    let mut app = App::new(&d, &s);
+    while librarian(&s, &d) {}
+    s.online.store(false, Relaxed);
+    let third = Some((432.0 + 2.0 * 204.0 + 90.0, 200.0));
+    app.frame(&s, &d, &Input::default());
+    app.frame(&s, &d, &Input { touch: third, ..Default::default() });
+    s.cards.lock().pop();
+    app.frame(&s, &d, &Input::default());
+    app.frame(&s, &d, &Input::default());
+}
