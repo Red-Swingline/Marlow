@@ -10,4 +10,5 @@ test = false
 doctest = false
 
 [dependencies]
+ab_glyph = { version = "0.2.33", default-features = false, features = ["libm"] }
 marlow-core = { path = "../core" }

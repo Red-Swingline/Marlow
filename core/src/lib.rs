@@ -3,9 +3,20 @@
 #![forbid(unsafe_code)]
 extern crate alloc;
 
+pub mod draw;
+pub mod engine;
 pub mod m4b;
+pub mod meta;
 pub mod player;
+pub mod shelf;
+pub mod stretch;
+#[cfg(test)]
+mod tests;
+
+pub mod ui;
 pub mod web;
+
+use alloc::{string::String, vec::Vec};
 
 /// A file, or anything else that can be read from any point.
 pub trait Source {
@@ -13,5 +24,20 @@ pub trait Source {
     /// Fills `buf` from `at`, or returns false.
     fn read_at(&mut self, at: u64, buf: &mut [u8]) -> bool;
 }
-#[cfg(test)]
-mod tests;
+
+/// What the app needs from the machine. Called from several threads.
+pub trait Host: Sync {
+    type File: Source;
+    /// File names in the audiobook folder.
+    fn list(&self) -> Vec<String>;
+    fn open(&self, name: &str) -> Option<Self::File>;
+    /// Marlow's own small files. `save` must replace the old one safely.
+    fn load(&self, key: &str) -> Option<Vec<u8>>;
+    fn save(&self, key: &str, bytes: &[u8]) -> bool;
+    fn micros(&self) -> u64;
+    fn random(&self) -> u64;
+    /// Gets a web page over HTTPS; None if offline, refused or over `max` bytes.
+    fn fetch(&self, url: &str, max: usize) -> Option<Vec<u8>>;
+    /// Waits a little.
+    fn rest(&self);
+}

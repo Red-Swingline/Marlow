@@ -6,4 +6,11 @@ edition = "2021"
 
 [dependencies]
 aac = { path = "../aac" }
+ab_glyph = { version = "0.2.33", default-features = false, features = ["libm", "variable-fonts"] }
 libm = "0.2"
+qrcodegen-no-heap = "1.8"
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+spin = { version = "0.12", default-features = false, features = ["mutex", "spin_mutex"] }
+zune-core = { version = "0.5", default-features = false }
+zune-jpeg = { version = "0.5.19", default-features = false }
+zune-png = { version = "0.5.4", default-features = false }

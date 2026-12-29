@@ -92,3 +92,84 @@ fn nonsense_is_refused() {
     assert_eq!(ask(&mut s, &mut card, &vec![b'a'; 20_000], 500).0, 431);
     assert_eq!(ask(&mut s, &mut card, b"DELETE /book HTTP/1.1\r\n\r\n", 500).0, 404);
 }
+
+#[test]
+fn speed_changes_time_but_not_pitch() {
+    use crate::stretch::Stretch;
+    // A voice-like buzz at 140 Hz whose loudness comes and goes.
+    let sound = |i: usize| {
+        let t = i as f64 / 48000.0;
+        let v: f64 = (1..12).map(|h| libm::sin(t * 140.0 * h as f64 * 6.283185307) / h as f64).sum();
+        (v * (0.2 + 0.1 * libm::sin(t * 9.0))) as f32
+    };
+    for speed in [0.5f32, 0.8, 1.0, 1.25, 1.7, 2.0, 3.0] {
+        let (mut s, mut n) = (Stretch::default(), 0usize);
+        let mut out = vec![0f32; 48000 * 2 * 10];
+        for part in out.chunks_mut(4096) {
+            s.fill(speed, part, |b| for o in b.chunks_exact_mut(2) { o[0] = sound(n); o[1] = o[0]; n += 1 });
+        }
+        let used = n - s.behind();
+        let ratio = used as f32 / 480_000.0;
+        assert!((ratio / speed - 1.0).abs() < 0.01, "{speed}: {ratio}");
+        // Pitch: the lag that best matches the sound with itself.
+        let m: Vec<f32> = out.chunks_exact(2).map(|c| c[0]).skip(96_000).take(24_000).collect();
+        let like = |lag: usize| m[lag..].iter().zip(&m).map(|(a, b)| a * b).sum::<f32>();
+        let best = (250..480).max_by(|a, b| like(*a).total_cmp(&like(*b))).unwrap();
+        assert!((48000.0 / best as f32 - 140.0).abs() < 1.5, "{speed}: {}", 48000.0 / best as f32);
+        // Clean joins: no step bigger than the sound itself makes.
+        let step = |v: &[f32]| v.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        let plain: Vec<f32> = (0..480_000).map(sound).collect();
+        assert!(step(&m) < step(&plain) * 1.3, "{speed}: {} {}", step(&m), step(&plain));
+        if speed == 1.0 {
+            assert!(out.chunks_exact(2).enumerate().all(|(i, c)| c[0] == sound(i)));
+        }
+    }
+}
+
+#[test]
+fn places_survive_the_trip_and_damage_is_noticed() {
+    use crate::shelf::*;
+    let p = |n: &str, at| Place { name: n.into(), at, length: 900, rate: 44100, speed: 125, done: at == 900, turn: 3 };
+    let all = vec![p("Où est Zoé.m4b", 5), p("tab\tin name.m4b", 900)];
+    let b = write_places(&all);
+    assert_eq!(read_places(&b).unwrap(), all);
+    assert_eq!(read_places(&write_places(&[])).unwrap(), vec![]);
+    for cut in 0..b.len() { assert!(read_places(&b[..cut]).is_none(), "{cut}") }
+}
+
+#[test]
+fn cards_survive_the_trip() {
+    use crate::shelf::*;
+    let c = Card { name: "a.m4b".into(), title: "Título".into(), author: "É".into(), length: 7, rate: 44100, problem: None, cover: true, about: "Long".into(), looked: Looked::Found, ..Card::default() };
+    let px = vec![9u8; COVER * COVER * 3];
+    let b = pack(&c, &px);
+    assert_eq!(unpack("a.m4b", &b).unwrap(), (c, px));
+    for cut in [0, 3, 10, 18, 20, 25, 1000, b.len() - 1] { assert!(unpack("a", &b[..cut]).is_none(), "{cut}") }
+}
+
+#[test]
+fn the_right_edition_or_none() {
+    use crate::{meta::*, shelf::*};
+    let page = br#"{"products":[
+      {"title":"Project Hail Mary","runtime_length_min":"1025","authors":[{"name":"Andy Weir"}],"narrators":[{"name":"William Angiuli"}]},
+      {"title":"Summary of Project Hail Mary","runtime_length_min":970},
+      {"title":"Project Hail Mary","runtime_length_min":970,"authors":[{"name":"Andy Weir"}],"narrators":[{"name":"Ray Porter"}],"release_date":"2021-05-04",
+       "series":[{"title":"Hail","sequence":"1"}],"publisher_summary":"<p>One &amp; two<br>three</p>","product_images":{"500":"https://m.media-amazon.com/images/I/5.jpg"}}]}"#;
+    let card = |min: u64| Card { title: "Project Hail Mary: A Novel".into(), rate: 100, length: min * 6000, ..Card::default() };
+    let mut c = card(971);
+    let art = choose(&c, page).unwrap().unwrap().fill(&mut c);
+    assert_eq!((&c.narrator[..], &c.series[..], &c.year[..], &c.about[..]), ("Ray Porter", "Hail, Book 1", "2021", "One & two\nthree"));
+    assert_eq!(art.unwrap(), "https://m.media-amazon.com/images/I/5.jpg");
+    assert!(choose(&card(500), page).unwrap().is_none());
+    assert!(choose(&Card { title: "The Widow".into(), ..card(970) }, page).unwrap().is_none());
+    assert!(choose(&c, b"<html>Sign in to Wi-Fi").is_none());
+    assert!(choose(&c, b"{}").is_none());
+    let u = searches(&Card { author: "A & B".into(), ..card(1) });
+    assert!(u.len() == 2 && u[1].ends_with("title=Project%20Hail%20Mary&author=A"), "{u:?}");
+    assert_eq!(list(page).unwrap().len(), 3);
+    assert_eq!(list(br#"{"product":{"title":"X","runtime_length_min":5}}"#).unwrap()[0].minutes, 5);
+    assert!(list(br#"{"product":{"asin":"B000000000"}}"#).unwrap().is_empty());
+    assert!(search(" b08g9prs1k ").contains("/B08G9PRS1K?"));
+    assert!(search("nightstand").ends_with("keywords=nightstand") && search("Ann Leckie").ends_with("keywords=Ann%20Leckie"));
+    assert_eq!(plain("a < b &bogus; &#8217;x  <i>y</i> <"), "a < b &bogus; ’x y <");
+}

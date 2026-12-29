@@ -4,6 +4,11 @@ version = "0.1.0"
 license = "GPL-3.0-only"
 edition = "2021"
 
+[[bin]]
+name = "marlow"
+path = "src/main.rs"
+
 [dependencies]
 aac = { path = "../aac" }
 marlow-core = { path = "../core" }
+sdl2 = "0.39"

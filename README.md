@@ -5,53 +5,61 @@
 A free, open-source audiobook player for Nintendo Switch homebrew, written
 almost entirely in Rust.
 
-> **Early days.** What is here now is a test build with a plain text screen. It
-> plays books and takes uploads, but it does not remember your place yet.
+![The player: a car drives a night road past a post for each chapter, toward a lit house](docs/player.png)
 
-## Works now
+> **Early days.** This is a test build. Expect rough edges.
 
-- Plays M4B and M4A (AAC-LC, mono or stereo), with chapters
-- Add books over Wi-Fi from any browser. A dropped upload carries on where it
-  left off.
-- Keeps playing with the screen off
-- Skip 30 seconds, or by chapter
+## What it does
 
-## Planned
-
+- Plays M4B and M4A (AAC-LC, mono or stereo), with chapters and covers
 - Remembers your place in every book
-- A library with covers, and a proper player screen
-- Speed control and a sleep timer
-- A QR code for the upload page
+- The progress bar is the drive home: a post for each chapter, and the house at
+  the end of the book
+- Add books over Wi-Fi: scan the code with your phone, or use any browser. A
+  dropped upload carries on where it left off.
+- Finds narrators, series and descriptions in Audible's catalog. If it finds
+  nothing, search yourself or type an Audible ID.
+- Speed from 0.5 to 3 times without changing the voice's pitch
+- A sleep timer that fades out, or stops at the end of the chapter
+- Keeps playing with the screen off
+- Buttons or touch
+
+![The library](docs/library.png)
 
 ## What it won't do
 
 Marlow only plays books without copy protection, and has no tools for removing
 it. There are no accounts and no tracking, and your books stay on your SD card.
 
+To find book details, Marlow sends titles and authors to Audible (Amazon). You
+can turn that off on the Add books screen. The catalog isn't an official public
+service, so it may stop working one day; everything else would carry on.
+
 ## Trying it
 
 Build it (below), put `marlow.nro` in `/switch/` on the SD card, and start it
 from the homebrew menu. Books live in `/audiobooks/`.
 
+The buttons are shown along the bottom of each screen, and can be tapped. In the
+player:
+
 | | |
 |---|---|
-| Up / Down, A | Pick a book, play it |
-| B | Pause |
+| A | Play or pause |
 | Left / Right | 30 seconds back or on |
 | L / R | Chapter back or on |
-| Y | Uploads on or off |
+| ZL / ZR | Slower or faster |
+| Y | Sleep timer |
 | X | Screen off; any button wakes it |
-| + | Quit |
+| − | Chapters |
+| Up | About this book |
+| B | Library |
 
-Press Y, then open the address on the screen in a browser on the same Wi-Fi and
-type the PIN. Uploads are not encrypted, so use this at home and not on public
-Wi-Fi. The server only runs while uploads are on, and it can only add books to
-the audiobook folder.
+Uploads are not encrypted, so use them at home and not on public Wi-Fi. The
+server runs only while the Add books screen is open, needs the PIN shown there,
+and can only add books to the audiobook folder.
 
 If you start the homebrew menu from the Album, pressing HOME closes Marlow.
-
-The test build writes speed and battery numbers to `/audiobooks/test-log.txt`.
-They stay on the card.
 
 ## Building
 
@@ -60,17 +68,21 @@ You need Rust and Docker. devkitPro runs inside the container.
     ./build-switch.sh     # marlow.nro
     cargo test            # the parts that run anywhere
 
-- `core/`: the M4B reader, player and upload server, as `no_std` Rust
+- `core/`: the whole app as `no_std` Rust: screens, M4B reader, player, uploads
 - `aac/`: the sound decoder
 - `ffi/` + `switch/`: the Switch app, with one C file to set the hardware up
-- `pc/`: desktop tools. `marlow-pc check BOOK.m4b` compares our sound with
-  ffmpeg's.
+- `pc/`: the same app in a window (needs SDL2), and tools to test it. `marlow
+  FOLDER` runs it, `marlow check BOOK.m4b` compares our sound with ffmpeg's.
 
 ## Credits and license
 
 The decoder in `aac/` is from [Symphonia](https://github.com/pdeljanov/Symphonia)
 by Philip Deljanov and Kostya Shishkov, changed to run without an operating
 system. It stays under the [MPL 2.0](aac/LICENSE). Everything else is
-[GPLv3](LICENSE).
+[GPLv3](LICENSE). The fonts are [Barlow](core/fonts/OFL-Barlow.txt) and
+[Literata](core/fonts/OFL-Literata.txt), under the Open Font License.
+
+Book details and covers belong to their publishers. Marlow isn't connected to
+Audible, Amazon or Nintendo.
 
 The code was written with Claude.

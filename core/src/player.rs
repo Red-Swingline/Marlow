@@ -122,7 +122,7 @@ impl<S: Source> Player<S> {
     }
 
     /// Fills `out` with stereo pairs; silence after the end.
-    pub fn render(&mut self, out: &mut [i16]) {
+    pub fn render(&mut self, out: &mut [f32]) {
         for o in out.chunks_exact_mut(2) {
             // Needs one sample behind and two ahead.
             while self.pos >= (FRAME + 1) as f64 && !self.ended {
@@ -130,13 +130,13 @@ impl<S: Source> Player<S> {
                 self.fill();
             }
             if self.ended {
-                o.fill(0);
+                o.fill(0.0);
                 continue;
             }
             let i = self.pos as usize;
             let t = (self.pos - i as f64) as f32;
             for (o, ch) in o.iter_mut().zip([&self.left, &self.right]) {
-                *o = (curve(ch[i - 1], ch[i], ch[i + 1], ch[i + 2], t) * 32767.0) as i16;
+                *o = curve(ch[i - 1], ch[i], ch[i + 1], ch[i + 2], t);
             }
             self.pos += self.step;
         }

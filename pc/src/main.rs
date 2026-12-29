@@ -1,187 +1,284 @@
-//! Desktop tools for the player. `check BOOK.m4b` compares our sound with
-//! ffmpeg's, packet by packet. `jump` checks that starting anywhere gives the
-//! same sound as playing up to there. `break` opens damaged copies.
-//! `serve FOLDER` runs the upload page on port 18734 with PIN 123456.
-use marlow_core::{m4b::Book, player::Player, web::*, Source};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
-use std::time::Instant;
+//! Marlow on a PC: the same app in a window, for trying things out.
+//! `marlow FOLDER` runs it. `marlow --tour FOLDER OUT` drives it through its
+//! screens and saves pictures. Anything else goes to the tools.
+use marlow_core::{draw, engine::*, ui::*, web::Store, Host};
+use sdl2::{audio::*, event::Event, keyboard::Scancode as K, mouse::MouseButton, pixels::PixelFormatEnum, render::*, sys};
+use std::{
+    io::Write,
+    path::PathBuf,
+    sync::{atomic::Ordering::Relaxed, Arc},
+    time::{Duration, Instant},
+};
+mod drill;
+mod tools;
+use tools::{Disk, Folder, Tcp};
 
-struct Disk(std::fs::File);
-impl Source for Disk {
-    fn len(&mut self) -> u64 {
-        self.0.metadata().map_or(0, |m| m.len())
-    }
-    fn read_at(&mut self, at: u64, buf: &mut [u8]) -> bool {
-        self.0.seek(SeekFrom::Start(at)).is_ok() && self.0.read_exact(buf).is_ok()
-    }
+struct Pc {
+    books: PathBuf,
+    own: PathBuf,
+    start: Instant,
 }
-
-fn jump(path: &str) {
-    let open = || Disk(std::fs::File::open(path).unwrap());
-    let mut a = Player::new(Book::open(&mut open()).unwrap(), open()).unwrap();
-    let mut b = Player::new(Book::open(&mut open()).unwrap(), open()).unwrap();
-    let (mut x, mut y) = (vec![0i16; 9600], vec![0i16; 9600]);
-    let len = a.book.length();
-    let (mut worst, mut slow) = (0, 0f64);
-    let mut r = 12345u64;
-    for i in 0..300 {
-        r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        let at = if i % 3 == 0 { a.book.chapters[(r >> 33) as usize % a.book.chapters.len()].start } else { (r >> 20) % (len - 200_000) };
-        // One starts right there; the other starts 40 packets early and plays up to it.
-        let t = Instant::now();
-        a.seek(at);
-        slow = slow.max(t.elapsed().as_secs_f64());
-        assert!(a.at() == at, "{} {at}", a.at());
-        let early = at.saturating_sub(40 * 1024) / 147 * 147 + at % 147; // same resampling phase
-        let early = if early > at { at } else { early };
-        b.seek(early);
-        let mut skip = vec![0i16; ((at - early) / 147 * 160 * 2) as usize];
-        b.render(&mut skip);
-        a.render(&mut x);
-        b.render(&mut y);
-        worst = worst.max(x.iter().zip(&y).map(|(p, q)| (*p as i32 - *q as i32).abs()).max().unwrap());
+impl Host for Pc {
+    type File = Disk;
+    fn list(&self) -> Vec<String> {
+        std::fs::read_dir(&self.books).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect()
     }
-    a.seek(len - 1000);
-    a.render(&mut x);
-    assert!(a.ended && a.faults == 0 && b.faults == 0);
-    println!("  300 jumps: sound differs by at most {worst} of 32768, slowest {:.1} ms", slow * 1e3);
-}
-
-struct Bytes(Vec<u8>);
-impl Source for Bytes {
-    fn len(&mut self) -> u64 { self.0.len() as u64 }
-    fn read_at(&mut self, at: u64, buf: &mut [u8]) -> bool {
-        let Some(s) = self.0.get(at as usize..).and_then(|s| s.get(..buf.len())) else { return false };
-        buf.copy_from_slice(s);
-        true
+    fn open(&self, name: &str) -> Option<Disk> {
+        std::fs::File::open(self.books.join(name)).ok().map(Disk)
     }
-}
-
-/// Header and index of a real book, with a little sound, then damaged.
-fn smash(path: &str) {
-    let whole = std::fs::read(path).unwrap();
-    let mdat = 36;
-    let moov = mdat + u32::from_be_bytes(whole[mdat..mdat + 4].try_into().unwrap()) as usize;
-    let mut small = whole[..mdat].to_vec();
-    small.extend(200_000u32.to_be_bytes());
-    small.extend(&whole[mdat + 4..mdat + 200_000]);
-    small.extend(&whole[moov..]);
-    // Skip over the big tables so most damage lands on the structure.
-    let mut spots: Vec<usize> = (200_036..small.len() - 4)
-        .filter(|&i| small[i..i + 4].iter().all(|c| c.is_ascii_alphanumeric() || *c == 0xa9)).collect();
-    spots.dedup_by(|a, b| *a < *b + 4);
-    let t = Instant::now();
-    let (mut n, mut opened, mut slow) = (0, 0, 0f64);
-    let mut r = 99u64;
-    let mut rnd = |m: usize| { r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (r >> 33) as usize % m };
-    while t.elapsed().as_secs() < 40 {
-        let mut b = Bytes(small.clone());
-        for _ in 0..1 + rnd(4) {
-            let i = (spots[rnd(spots.len())] + rnd(48)).saturating_sub(8).min(b.0.len() - 1);
-            b.0[i] = [0, 1, 127, 128, 255, rnd(256) as u8][rnd(6)];
+    fn load(&self, key: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.own.join(key)).ok()
+    }
+    fn save(&self, key: &str, b: &[u8]) -> bool {
+        let side = self.own.join(format!("{key}.new"));
+        std::fs::write(&side, b).and_then(|_| std::fs::rename(side, self.own.join(key))).is_ok()
+    }
+    fn micros(&self) -> u64 {
+        self.start.elapsed().as_micros() as u64 + 1_000_000
+    }
+    fn random(&self) -> u64 {
+        use std::hash::{BuildHasher, Hasher};
+        std::collections::hash_map::RandomState::new().build_hasher().finish()
+    }
+    fn fetch(&self, url: &str, max: usize) -> Option<Vec<u8>> {
+        if std::env::var_os("MARLOW_OFFLINE").is_some() {
+            return None;
         }
-        if rnd(5) == 0 { let l = rnd(b.0.len()); b.0.truncate(l) }
-        n += 1;
-        let one = Instant::now();
-        if let Ok(book) = Book::open(&mut b) {
-            opened += 1;
-            let len = book.length();
-            if let Ok(mut p) = Player::new(book, b) {
-                let mut out = [0i16; 4096];
-                for at in [0, len / 2, len.saturating_sub(1), u64::MAX] { p.seek(at); p.render(&mut out); }
+        let o = std::process::Command::new("curl")
+            .args(["-sfL", "--proto", "=https", "--proto-redir", "=https", "-m", "20", "--max-filesize", &max.to_string(), "--", url]).output().ok()?;
+        o.status.success().then_some(o.stdout)
+    }
+    fn rest(&self) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+struct Web(std::net::TcpListener);
+impl Net for Web {
+    type Conn = Tcp;
+    fn next(&mut self) -> Option<Tcp> {
+        let Ok((c, _)) = self.0.accept() else {
+            std::thread::sleep(Duration::from_millis(30));
+            return None;
+        };
+        let _ = c.set_nonblocking(false);
+        let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+        Some(Tcp(c))
+    }
+}
+
+struct Sound {
+    s: Arc<Shared>,
+    host: Arc<Pc>,
+    deck: Deck<Pc>,
+}
+impl AudioCallback for Sound {
+    type Channel = i16;
+    fn callback(&mut self, out: &mut [i16]) {
+        self.deck.fill(&self.s, &*self.host, out);
+    }
+}
+
+fn threads(s: &Arc<Shared>, host: &Arc<Pc>) -> Vec<std::thread::JoinHandle<()>> {
+    let go = |f: Box<dyn Fn(&Shared, &Pc) + Send>| {
+        let (s, h) = (s.clone(), host.clone());
+        std::thread::spawn(move || while !s.quit.load(Relaxed) { f(&s, &h) })
+    };
+    vec![
+        go(Box::new(|s, h| if !librarian(s, h) { h.rest() })),
+        go(Box::new(|s, h| if !finder(s, h) { h.rest() })),
+        go(Box::new(|s, h| {
+            h.rest();
+            if s.web_on.load(Relaxed) {
+                if let Ok(l) = std::net::TcpListener::bind("0.0.0.0:18735") {
+                    let _ = l.set_nonblocking(true);
+                    let b = h.books.clone();
+                    serve(s, h, &mut Web(l), || Box::new(Folder(b.clone())) as Box<dyn Store>);
+                }
+            }
+        })),
+    ]
+}
+
+/// Hands the picture to SDL the way the Switch shell does.
+struct Show<'a> {
+    canvas: Canvas<sdl2::video::Window>,
+    make: &'a TextureCreator<sdl2::video::WindowContext>,
+    textures: Vec<Option<Texture<'a>>>,
+}
+impl Show<'_> {
+    fn load(&mut self, c: &draw::Canvas) {
+        for p in &c.patches {
+            let i = p.texture as usize;
+            if self.textures[i].is_none() {
+                let side = if i == 1 { draw::SHEET as u32 } else { p.w };
+                let mut t = self.make.create_texture_static(PixelFormatEnum::RGBA32, side, side).unwrap();
+                t.set_blend_mode(BlendMode::BLEND);
+                t.set_scale_mode(ScaleMode::Linear);
+                t.update(None, &vec![0; (side * side * 4) as usize], side as usize * 4).unwrap();
+                self.textures[i] = Some(t);
+            }
+            let r = sdl2::rect::Rect::new(p.x as i32, p.y as i32, p.w, p.h);
+            self.textures[i].as_mut().unwrap().update(r, &p.rgba, p.w as usize * 4).unwrap();
+        }
+    }
+    fn draw(&mut self, c: &draw::Canvas) {
+        self.canvas.set_draw_color((0, 0, 0));
+        self.canvas.clear();
+        self.canvas.set_blend_mode(BlendMode::BLEND);
+        for b in &c.batches {
+            let t = self.textures.get(b.texture as usize).and_then(|t| t.as_ref()).map_or(std::ptr::null_mut(), |t| t.raw());
+            if b.texture != 0 && t.is_null() {
+                continue;
+            }
+            // SAFETY: our vertex has SDL_Vertex's layout, and every index is in range.
+            unsafe {
+                sys::SDL_RenderGeometry(self.canvas.raw(), t, c.vertices.as_ptr().cast(), c.vertices.len() as i32, c.indices[b.first as usize..].as_ptr(), b.count as i32);
             }
         }
-        slow = slow.max(one.elapsed().as_secs_f64());
     }
-    println!("  {n} damaged copies, {opened} still opened, none crashed, slowest {:.0} ms", slow * 1e3);
+    fn shot(&mut self, path: &std::path::Path) {
+        let (w, h) = self.canvas.output_size().unwrap();
+        let px = self.canvas.read_pixels(None, PixelFormatEnum::RGB24).unwrap();
+        let mut f = std::fs::File::create(path).unwrap();
+        write!(f, "P6 {w} {h} 255\n").unwrap();
+        f.write_all(&px).unwrap();
+    }
 }
 
-struct Tcp(std::net::TcpStream);
-impl Conn for Tcp {
-    fn read(&mut self, b: &mut [u8]) -> usize { self.0.read(b).unwrap_or(0) }
-    fn write(&mut self, b: &[u8]) -> bool { self.0.write_all(b).is_ok() }
-}
-struct Folder(std::path::PathBuf);
-impl Store for Folder {
-    fn size(&mut self, n: &str) -> Option<u64> { std::fs::metadata(self.0.join(n)).ok().map(|m| m.len()) }
-    fn free(&mut self) -> u64 { 1 << 40 }
-    fn append(&mut self, n: &str, d: &[u8]) -> bool {
-        std::fs::OpenOptions::new().append(true).create(true).open(self.0.join(n)).and_then(|mut f| f.write_all(d)).is_ok()
-    }
-    fn finish(&mut self, p: &str, n: &str) -> Result<(), &'static str> {
-        let from = self.0.join(p);
-        if Book::open(&mut Disk(std::fs::File::open(&from).unwrap())).is_err() {
-            let _ = std::fs::remove_file(from);
-            return Err("This isn't an audiobook we can play.");
-        }
-        std::fs::rename(from, self.0.join(n)).map_err(|_| "Couldn't save it.")
-    }
-}
-fn serve(folder: &str) {
-    let l = std::net::TcpListener::bind("127.0.0.1:18734").unwrap();
-    let mut s = Server::new("123456".into());
-    let mut buf = vec![0; 1 << 20];
-    for c in l.incoming().flatten() {
-        let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-        s.handle(&mut Tcp(c), &mut Folder(folder.into()), &mut buf);
-    }
-}
+const KEYS: [(K, u32); 20] = [
+    (K::Return, A), (K::Space, A), (K::Escape, B), (K::Backspace, B), (K::X, X), (K::Y, Y), (K::Z, Y), (K::PageUp, L), (K::PageDown, R),
+    (K::Minus, ZL), (K::Equals, ZR), (K::Q, PLUS), (K::C, MINUS), (K::Left, LEFT), (K::Right, RIGHT), (K::Up, UP), (K::Down, DOWN),
+    (K::B, B), (K::L, L), (K::R, R),
+];
 
 fn main() {
-    let a: Vec<String> = std::env::args().skip(1).collect();
-    let [cmd, path] = &a[..] else { return eprintln!("marlow-pc info|check BOOK.m4b") };
-    match &cmd[..] {
-        "serve" => return serve(path),
-        "jump" => return jump(path),
-        "break" => return smash(path),
-        _ => {}
-    }
-    let mut src = Disk(std::fs::File::open(path).unwrap());
-    let t = Instant::now();
-    let book = Book::open(&mut src).unwrap();
-    println!(
-        "{} / {}: {:.2} h, {} chapters, cover {} KB, opened in {:.0} ms",
-        book.title, book.author, book.length() as f64 / book.rate as f64 / 3600.0, book.chapters.len(),
-        book.cover().map_or(0, |c| c.len() / 1000), t.elapsed().as_secs_f64() * 1e3
-    );
-    if cmd == "info" {
-        for c in &book.chapters {
-            println!("{:10.2} {}", c.start as f64 / book.rate as f64, c.title);
-        }
+    let mut a: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(seed) = match &a[..] { [c, _] if c == "drill" => Some(0), [c, _, n] if c == "monkey" => n.parse().ok(), _ => None } {
+        let own = std::env::temp_dir().join(format!("marlow-drill-{}", std::process::id()));
+        std::fs::create_dir_all(&own).unwrap();
+        let host = Pc { books: PathBuf::from(&a[1]), own: own.clone(), start: Instant::now() };
+        if a[0] == "drill" { drill::drill(&host) } else { drill::monkey(&host, seed) }
+        std::fs::remove_dir_all(own).unwrap();
         return;
     }
-    let mut ff = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-flags2", "+skip_manual", "-i", path, "-map", "0:a:0", "-f", "f32le", "-"])
-        .stdout(std::process::Stdio::piped()).spawn().unwrap();
-    let mut theirs = BufReader::with_capacity(1 << 20, ff.stdout.take().unwrap());
-    let mut dec = aac::Decoder::new(&book.config).unwrap();
-    let mut c = book.seek(0).unwrap();
-    let (mut raw, mut pkt) = (vec![0u8; 1024 * 4 * dec.channels], vec![]);
-    let (mut sig, mut err, mut bad, mut failed, mut n, mut worst) = (0f64, 0f64, 0, 0, 0, 0f64);
-    let mut spent = 0f64;
-    while let Some((at, size)) = book.next(&mut c) {
-        pkt.resize(size, 0);
-        assert!(src.read_at(at, &mut pkt));
-        let t = Instant::now();
-        let ch = dec.channels;
-        let (r, l, rr) = dec.decode(&pkt);
-        spent += t.elapsed().as_secs_f64();
-        failed += r.is_err() as usize;
-        if theirs.read_exact(&mut raw).is_err() { println!("ffmpeg ended at packet {n}"); break; }
-        let (mut s, mut e) = (0f64, 0f64);
-        for (i, x) in raw.chunks_exact(4).enumerate() {
-            let x = f32::from_le_bytes(x.try_into().unwrap()) as f64;
-            let y = if i % ch == 0 { l[i / ch] } else { rr[i / ch] } as f64;
-            s += x * x;
-            e += (x - y) * (x - y);
-        }
-        sig += s; err += e; n += 1;
-        let rms = (e / (1024 * ch) as f64).sqrt();
-        worst = worst.max(rms);
-        bad += (rms > 1.0 / 32768.0) as usize;
+    let tour = (a.first().is_some_and(|x| x == "--tour") && a.len() == 3).then(|| {
+        a.remove(0);
+        PathBuf::from(a.pop().unwrap())
+    });
+    if a.len() != 1 || !std::path::Path::new(&a[0]).is_dir() {
+        return tools::run(a);
     }
-    println!(
-        "  {n} packets, {failed} failed, {bad} differ by more than one 16-bit step, worst rms {worst:.2e}, SNR {:.1} dB, decoding {:.0}x real time",
-        10.0 * (sig / err.max(1e-30)).log10(), n as f64 * 1024.0 / book.rate as f64 / spent
-    );
+    let books = PathBuf::from(&a[0]);
+    let own = std::env::var_os("MARLOW_HOME").map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share/marlow")
+    });
+    std::fs::create_dir_all(&own).unwrap();
+    let host = Arc::new(Pc { books, own, start: Instant::now() });
+    let s = Arc::new(Shared::new());
+
+    let sdl = sdl2::init().unwrap();
+    sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "linear");
+    let video = sdl.video().unwrap();
+    let size = if tour.is_some() { (1920, 1080) } else { (1280, 720) };
+    let w = video.window("Marlow", size.0, size.1).position_centered().resizable().build().unwrap();
+    let mut canvas = w.into_canvas().present_vsync().build().unwrap();
+    canvas.set_logical_size(1280, 720).unwrap();
+    let make = canvas.texture_creator();
+    let mut show = Show { canvas, make: &make, textures: (0..32).map(|_| None).collect() };
+    let spec = AudioSpecDesired { freq: Some(48_000), channels: Some(2), samples: Some(2048) };
+    let audio = sdl.audio().and_then(|x| x.open_playback(None, &spec, |_| Sound { s: s.clone(), host: host.clone(), deck: Deck::default() }));
+    if let Ok(d) = &audio {
+        d.resume();
+    }
+    let hands = threads(&s, &host);
+    let mut app = App::new(&*host, &s);
+    if let Some(out) = tour {
+        crate::tour(&mut app, &s, &host, &mut show, &out);
+    } else {
+        let mut events = sdl.event_pump().unwrap();
+        let mut touch = None;
+        while !app.quit {
+            for e in events.poll_iter() {
+                match e {
+                    Event::Quit { .. } => app.quit = true,
+                    Event::MouseButtonDown { mouse_btn: MouseButton::Left, x, y, .. } => touch = Some((x as f32, y as f32)),
+                    Event::MouseMotion { x, y, .. } if touch.is_some() => touch = Some((x as f32, y as f32)),
+                    Event::MouseButtonUp { .. } => touch = None,
+                    _ => {}
+                }
+            }
+            let k = events.keyboard_state();
+            let held = KEYS.iter().filter(|x| k.is_scancode_pressed(x.0)).fold(0, |h, x| h | x.1);
+            app.frame(&s, &*host, &Input { held, touch, battery: -1.0, charging: false, ip: [127, 0, 0, 1] });
+            if let Some((title, was)) = app.ask.take() {
+                let o = std::process::Command::new("zenity").args(["--entry", "--title", &title, "--text", &title, "--entry-text", &was]).output();
+                app.typed(&s, o.ok().filter(|o| o.status.success()).and_then(|o| String::from_utf8(o.stdout).ok()));
+            }
+            show.load(&app.canvas);
+            if app.dark {
+                show.canvas.set_draw_color((0, 0, 0));
+                show.canvas.clear();
+            } else {
+                show.draw(&app.canvas);
+            }
+            show.canvas.present();
+        }
+    }
+    s.quit.store(true, Relaxed);
+    drop(audio);
+    app.close(&s, &*host);
+    for h in hands {
+        let _ = h.join();
+    }
+}
+
+fn tour(app: &mut App, s: &Shared, host: &Pc, show: &mut Show, out: &std::path::Path) {
+    std::fs::create_dir_all(out).unwrap();
+    icon(&mut app.canvas);
+    show.load(&app.canvas);
+    show.draw(&app.canvas);
+    show.shot(&out.join("icon.ppm"));
+    let list: &[(u32, u32, &str)] = &[
+        (0, 1, "loading"), (0, 500, "library"), (RIGHT, 40, "library-next"), (X, 60, "details"), (DOWN, 20, "details-down"), (Y, 260, "find"), (B, 10, ""), (B, 10, ""),
+        (LEFT, 10, ""), (A, 60, "player-start"), (R, 30, ""), (R, 30, ""), (R, 30, ""), (R, 30, ""), (ZR, 30, ""), (ZR, 30, ""), (Y, 90, "player"),
+        (MINUS, 40, "chapters"), (B, 20, ""), (A, 60, "paused"), (B, 60, "library-after"), (Y, 60, "add"), (B, 20, ""),
+    ];
+    for (held, frames, name) in list {
+        for i in 0..*frames {
+            let held = if i < 2 { *held } else { 0 };
+            app.frame(s, host, &Input { held, touch: None, battery: 71.0, charging: false, ip: [192, 168, 1, 23] });
+            show.load(&app.canvas);
+            if i + 1 == *frames && !name.is_empty() {
+                show.draw(&app.canvas);
+                show.shot(&out.join(format!("{name}.ppm")));
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    }
+}
+
+/// The icon: a road at night, leading to a house with its lights on. The left
+/// 720 by 720 of the picture.
+fn icon(c: &mut draw::Canvas) {
+    use draw::{alpha, rgb};
+    let (lamp, ink) = (rgb(0xffc35a), rgb(0xe6ebf8));
+    c.begin();
+    c.shade(0.0, 0.0, 720.0, 440.0, [rgb(0x0a1026), rgb(0x0a1026), rgb(0x2b3a78), rgb(0x2b3a78)]);
+    for (x, y, r) in [(90.0, 90.0, 5.0), (210.0, 170.0, 3.5), (150.0, 290.0, 3.0), (610.0, 80.0, 5.0), (540.0, 190.0, 3.0), (660.0, 250.0, 3.5), (330.0, 60.0, 3.5)] {
+        c.disc(x, y, r, alpha(ink, 0.8));
+    }
+    c.rect(0.0, 438.0, 720.0, 282.0, rgb(0x0c1229));
+    c.shape(&[(330.0, 438.0), (390.0, 438.0), (640.0, 720.0), (80.0, 720.0)], rgb(0x2a3560));
+    c.glow(360.0, 330.0, 330.0, alpha(lamp, 0.6));
+    c.shape(&[(356.0, 470.0), (364.0, 470.0), (367.0, 505.0), (353.0, 505.0)], lamp);
+    c.shape(&[(351.0, 530.0), (369.0, 530.0), (374.0, 585.0), (346.0, 585.0)], lamp);
+    c.shape(&[(343.0, 622.0), (377.0, 622.0), (386.0, 720.0), (334.0, 720.0)], lamp);
+    let wall = rgb(0x121a38);
+    c.rect(425.0, 185.0, 34.0, 80.0, wall);
+    c.shape(&[(200.0, 290.0), (360.0, 160.0), (520.0, 290.0)], rgb(0x1a2550));
+    c.rect(232.0, 288.0, 256.0, 152.0, wall);
+    c.rect(262.0, 318.0, 74.0, 66.0, lamp);
+    c.rect(296.0, 318.0, 6.0, 66.0, wall);
+    c.rect(384.0, 318.0, 68.0, 122.0, lamp);
 }

@@ -52,6 +52,10 @@ struct Track {
 pub struct Book {
     pub title: String,
     pub author: String,
+    pub narrator: String,
+    pub about: String,
+    /// Usually a date.
+    pub year: String,
     pub chapters: Vec<Chapter>,
     pub rate: u32,
     /// Sets up the decoder.
@@ -403,11 +407,15 @@ impl Book {
             let (p, q) = find(b, p, q, &[name, b"data"])?;
             (p + 8 <= q).then_some((p + 8, q))
         };
-        let words = |name| tag(name).map(|(p, q)| text(&b[p..q])).unwrap_or_default();
-        let (title, author) = (words(b"\xa9nam"), words(b"\xa9ART"));
+        let words = |name: &[u8; 4]| tag(name).map(|(p, q)| text(&b[p..q])).unwrap_or_default();
+        let first = |names: &[&[u8; 4]]| names.iter().map(|n| words(n)).find(|s: &String| !s.is_empty()).unwrap_or_default();
+        let (title, author) = (words(b"\xa9nam"), first(&[b"aART", b"\xa9ART"]));
+        // Audible's files, and most others, put the narrator under "composer".
+        let narrator = first(&[b"\xa9nrt", b"\xa9wrt"]);
+        let (about, year) = (first(&[b"ldes", b"desc", b"\xa9cmt"]), words(b"\xa9day"));
         let cover = tag(b"covr");
         let config = sound.config.clone();
-        Ok(Book { title, author, chapters, rate, config, packets, cover, sound, index })
+        Ok(Book { title, author, narrator, about, year, chapters, rate, config, packets, cover, sound, index })
     }
 
     /// In samples.
