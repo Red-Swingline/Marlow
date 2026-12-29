@@ -143,6 +143,13 @@ impl Host for Switch {
             rename(side.as_ptr(), own.as_ptr()) == 0
         }
     }
+    fn delete_book(&self, name: &str) -> bool {
+        // SAFETY: a valid path.
+        unsafe { remove(path(BOOKS, name).as_ptr()) == 0 }
+    }
+    fn delete_own(&self, key: &str) {
+        unsafe { remove(path(OWN, key).as_ptr()) };
+    }
     fn micros(&self) -> u64 {
         unsafe { hw_micros() }
     }

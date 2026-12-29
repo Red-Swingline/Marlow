@@ -33,6 +33,12 @@ impl Host for Pc {
         let side = self.own.join(format!("{key}.new"));
         std::fs::write(&side, b).and_then(|_| std::fs::rename(side, self.own.join(key))).is_ok()
     }
+    fn delete_book(&self, name: &str) -> bool {
+        std::fs::remove_file(self.books.join(name)).is_ok()
+    }
+    fn delete_own(&self, key: &str) {
+        let _ = std::fs::remove_file(self.own.join(key));
+    }
     fn micros(&self) -> u64 {
         self.start.elapsed().as_micros() as u64 + 1_000_000
     }
@@ -240,7 +246,7 @@ fn tour(app: &mut App, s: &Shared, host: &Pc, show: &mut Show, out: &std::path::
     show.draw(&app.canvas);
     show.shot(&out.join("icon.ppm"));
     let list: &[(u32, u32, &str)] = &[
-        (0, 1, "loading"), (0, 500, "library"), (RIGHT, 40, "library-next"), (X, 60, "details"), (DOWN, 20, "details-down"), (Y, 260, "find"), (B, 10, ""), (B, 10, ""),
+        (0, 1, "loading"), (0, 500, "library"), (RIGHT, 40, "library-next"), (X, 60, "details"), (X, 20, "delete"), (RIGHT, 20, "delete-yes"), (B, 5, ""), (DOWN, 20, "details-down"), (Y, 260, "find"), (B, 10, ""), (B, 10, ""),
         (LEFT, 10, ""), (A, 60, "player-start"), (R, 30, ""), (R, 30, ""), (R, 30, ""), (R, 30, ""), (ZR, 30, ""), (ZR, 30, ""), (Y, 90, "player"),
         (MINUS, 40, "chapters"), (B, 20, ""), (A, 60, "paused"), (B, 60, "library-after"), (Y, 60, "add"), (B, 20, ""),
     ];

@@ -24,6 +24,7 @@ almost entirely in Rust.
 - Speed from 0.5 to 3 times without changing the voice's pitch
 - A sleep timer that fades out, or stops at the end of the chapter
 - Keeps playing with the screen off
+- Deletes books you've finished with, after asking
 - Buttons or touch
 
 ![The library](docs/library.png)

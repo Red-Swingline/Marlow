@@ -63,11 +63,26 @@ pub fn drill(host: &Pc) {
         s.play.store(true, Relaxed);
         run(&s, 1.0);
         assert!(!s.ended.load(Relaxed));
+        let open = || std::fs::read_dir("/proc/self/fd").unwrap().flatten().filter_map(|f| std::fs::read_link(f.path()).ok()).filter(|p| p.ends_with(&name)).count();
+        assert!(open() == 1);
+        s.erase("not a book.m4b", true);
+        run(&s, 0.01);
+        assert!(open() == 0 && s.now().is_none(), "still open");
         println!("  ok {name}");
     }
 }
 
-pub fn monkey(host: &Pc, seed: u64) {
+pub fn monkey(real: &Pc, seed: u64) {
+    // It deletes books too, so it only ever sees links in a folder of its own.
+    let host = &Pc { books: real.own.join("links"), own: real.own.clone(), start: real.start };
+    std::fs::create_dir_all(&host.books).unwrap();
+    let from = std::fs::canonicalize(&real.books).unwrap();
+    let link = || for n in std::fs::read_dir(&from).unwrap().flatten() {
+        let _ = std::os::unix::fs::symlink(n.path(), host.books.join(n.file_name()));
+    };
+    let before = std::fs::read_dir(&from).unwrap().count();
+    link();
+    let mut deleted = 0;
     let s = Shared::new();
     let mut app = App::new(host, &s);
     let mut d: Deck<Pc> = Deck::default();
@@ -93,6 +108,8 @@ pub fn monkey(host: &Pc, seed: u64) {
         d.fill(&s, host, &mut buf);
         if rnd(3) == 0 { librarian(&s, host); }
         if rnd(20) == 0 { finder(&s, host); }
+        if s.erased.lock().is_some_and(|gone| gone) { deleted += 1 }
+        if rnd(3000) == 0 { link(); s.look_again.store(true, Relaxed) }
         if rnd(500) == 0 { s.look_again.store(true, Relaxed) }
         let c = &app.canvas;
         assert!(c.indices.iter().all(|i| (*i as usize) < c.vertices.len()));
@@ -102,7 +119,8 @@ pub fn monkey(host: &Pc, seed: u64) {
         frames += 1;
     }
     app.close(&s, host);
+    assert_eq!(std::fs::read_dir(&from).unwrap().count(), before, "a real file is gone");
     let b = host.load("places.txt").unwrap();
     assert!(marlow_core::shelf::read_places(&b).is_some());
-    println!("  seed {seed}: {frames} frames, no trouble; {seen:?}");
+    println!("  seed {seed}: {frames} frames, {deleted} links deleted, no trouble; {seen:?}");
 }

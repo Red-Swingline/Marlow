@@ -35,6 +35,10 @@ pub trait Host: Sync {
     /// Marlow's own small files. `save` must replace the old one safely.
     fn load(&self, key: &str) -> Option<Vec<u8>>;
     fn save(&self, key: &str, bytes: &[u8]) -> bool;
+    /// Deletes a book for good; false if it is still there.
+    fn delete_book(&self, name: &str) -> bool;
+    /// Deletes one of Marlow's own files, if there is one.
+    fn delete_own(&self, key: &str);
     fn micros(&self) -> u64;
     fn random(&self) -> u64;
     /// Gets a web page over HTTPS; None if offline, refused or over `max` bytes.

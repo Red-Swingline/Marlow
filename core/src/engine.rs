@@ -46,6 +46,8 @@ pub struct Shared {
     /// Time left in output samples, or NO_TIMER or CHAPTER_END.
     pub sleep: AtomicI64,
     open: Mutex<Option<(String, u64)>>,
+    /// Close the open book; false again once it is closed.
+    shut: AtomicBool,
     // From the sound thread
     pub at: AtomicU64,
     pub ended: AtomicBool,
@@ -59,6 +61,9 @@ pub struct Shared {
     pub want: Mutex<Vec<String>>,
     pub covers: Mutex<Vec<(String, Vec<u8>)>>,
     pub places: Mutex<Option<Vec<u8>>>,
+    /// A book to delete, and whether that worked.
+    erase: Mutex<Option<String>>,
+    pub erased: Mutex<Option<bool>>,
     /// Look books up online.
     pub online: AtomicBool,
     /// A search typed on the screen, and its answer; Err says what went wrong.
@@ -118,6 +123,15 @@ impl Shared {
         self.at.store(at, Relaxed);
         *self.open.lock() = Some((name.into(), at));
     }
+    /// Deletes a book. It must not be the open one, unless `close`.
+    pub fn erase(&self, name: &str, close: bool) {
+        if close {
+            self.play.store(false, Relaxed);
+            *self.open.lock() = None;
+            self.shut.store(true, Relaxed);
+        }
+        *self.erase.lock() = Some(name.into());
+    }
     pub fn go(&self, at: u64) {
         self.nudge.store(0, Relaxed);
         self.go.store(at + 1, Relaxed);
@@ -148,6 +162,12 @@ impl<H: Host> Default for Deck<H> {
 impl<H: Host> Deck<H> {
     /// Fills `out` with stereo pairs at 48 kHz. Never waits for the screen.
     pub fn fill(&mut self, s: &Shared, host: &H, out: &mut [i16]) {
+        if s.shut.load(Relaxed) {
+            (self.player, self.now, self.level) = (None, None, 0.0);
+            self.stretch.reset();
+            *s.now.lock() = None;
+            s.shut.store(false, Relaxed);
+        }
         let new = s.open.try_lock().and_then(|mut o| o.take());
         if let Some((name, at)) = new {
             self.player = None; // give the memory back first
@@ -267,8 +287,9 @@ pub fn librarian<H: Host>(s: &Shared, host: &H) -> bool {
             }
             while errand(s, host) {} // a big library takes a while
             let Some(mut f) = host.open(&n) else { continue };
-            let key = shelf::key(&n, f.len());
-            let card = match host.load(&key).and_then(|b| shelf::unpack(&n, &b)) {
+            let size = f.len();
+            let key = shelf::key(&n, size);
+            let mut card = match host.load(&key).and_then(|b| shelf::unpack(&n, &b)) {
                 Some((c, _)) => c,
                 None => {
                     let made = shelf::make_card(host, &n, &mut f, &mut || {
@@ -280,6 +301,7 @@ pub fn librarian<H: Host>(s: &Shared, host: &H) -> bool {
                     c
                 }
             };
+            card.size = size;
             s.cards.lock().push(Arc::new(card));
         }
         s.scanned.store(true, Relaxed);
@@ -288,9 +310,40 @@ pub fn librarian<H: Host>(s: &Shared, host: &H) -> bool {
     false
 }
 
-/// The small jobs that can't wait for a long one: places and covers.
+/// Deletes a book and what Marlow kept about it, except its place.
+fn erase<H: Host>(s: &Shared, host: &H, name: &str) -> bool {
+    // The card can't delete an open file, so the sound thread closes it first.
+    for _ in 0..40 {
+        if !s.shut.load(Relaxed) {
+            break;
+        }
+        host.rest();
+    }
+    let Some(size) = host.open(name).map(|mut f| f.len()) else { return false };
+    // Another thread may be reading it for a moment.
+    let gone = safe_name(name).is_some() && (0..20).any(|i| {
+        if i > 0 {
+            host.rest();
+        }
+        host.delete_book(name)
+    });
+    if gone {
+        s.cards.lock().retain(|c| c.name != name);
+        host.delete_own(&shelf::key(name, size));
+        host.delete_own(&shelf::index_key(name, size));
+    }
+    gone
+}
+
+/// The small jobs that can't wait for a long one: places, deleting, covers.
 fn errand<H: Host>(s: &Shared, host: &H) -> bool {
     if save_places(s, host) {
+        return true;
+    }
+    let name = s.erase.lock().take();
+    if let Some(name) = name {
+        let gone = erase(s, host, &name);
+        *s.erased.lock() = Some(gone);
         return true;
     }
     let want = s.want.lock().pop();

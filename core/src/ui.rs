@@ -62,6 +62,7 @@ pub enum Screen {
     Player,
     Chapters,
     Details,
+    Delete,
     Find,
     Add,
 }
@@ -123,6 +124,9 @@ fn long(seconds: u64) -> String {
         (h, 0) => format!("{h} h"),
         (h, m) => format!("{h} h {m} min"),
     }
+}
+fn bytes(n: u64) -> String {
+    if n >= 1_000_000_000 { format!("{:.1} GB", n as f64 / 1e9) } else { format!("{} MB", (n / 1_000_000).max(1)) }
 }
 /// Steady nonsense from a number, 0 to 1.
 fn dice(n: u32) -> f32 {
@@ -390,6 +394,24 @@ impl App {
                     self.go(Screen::Find);
                     self.search(s, meta::ask_for(&c));
                 },
+                X => self.screen = Screen::Delete,
+                _ => {}
+            },
+            // Starts on "Keep it", so nothing goes by pressing one button twice.
+            Screen::Delete => match k {
+                LEFT | RIGHT => self.pick = (k == RIGHT) as usize,
+                A if self.pick == 1 => {
+                    let name = self.about.clone();
+                    let close = self.open == name;
+                    if close {
+                        self.note_place(s);
+                        self.save(s);
+                        self.open = String::new();
+                    }
+                    s.erase(&name, close);
+                    self.go(Screen::Library);
+                }
+                A | B => (self.screen, self.pick) = (Screen::Details, 0),
                 _ => {}
             },
             Screen::Find => match k {
@@ -426,7 +448,7 @@ impl App {
             (Act::Key(k), _) => self.press(s, host, k),
             // The first tap chooses, the second one opens.
             (Act::Item(i), Screen::Library) if i != self.focus => self.focus = i,
-            (Act::Item(i), Screen::Find) if i != self.pick => self.pick = i,
+            (Act::Item(i), Screen::Find | Screen::Delete) if i != self.pick => self.pick = i,
             (Act::Item(i), Screen::Chapters) => { self.pick = i; self.press(s, host, A) }
             (Act::Item(_), _) => self.press(s, host, A),
             (Act::Road, _) => {}
@@ -509,6 +531,7 @@ impl App {
                     let to = self.focus as i32 + rows * COLS as i32;
                     self.focus = to.clamp(0, (self.cards.len() as i32 - 1).max(0)) as usize;
                 }
+                Screen::Delete => {}
                 _ => self.pick = (self.pick as i32 + rows).max(0) as usize,
             }
         }
@@ -542,6 +565,9 @@ impl App {
                 self.hits = Some(a);
                 self.moved = self.now;
             }
+        }
+        if let Some(gone) = s.erased.try_lock().and_then(|mut e| e.take()) {
+            self.note = Some((if gone { "Deleted." } else { "Couldn't delete it." }.into(), self.now));
         }
         let came = s.covers.try_lock().map(|mut c| core::mem::take(&mut *c)).unwrap_or_default();
         for (name, rgba) in came {
@@ -580,6 +606,7 @@ impl App {
             Screen::Player => self.player(s),
             Screen::Chapters => self.chapters(s),
             Screen::Details => self.about(s),
+            Screen::Delete => self.delete(s),
             Screen::Find => self.find(),
             Screen::Add => self.add(s),
         }
@@ -723,7 +750,13 @@ impl App {
             }
             self.cover(s, card, x, y, CELL, if card.problem.is_some() { 0.45 } else { 1.0 });
             let (_, f) = self.left(card);
+            let twin = cards.iter().any(|o| o.name != card.name && o.title == card.title);
             let c = &mut self.canvas;
+            if twin {
+                let (t, w) = (card.kind(), c.width(Face::Bold, 16.0, &card.kind()) + 18.0);
+                c.round(x + CELL - w - 6.0, y + 6.0, w, 26.0, 13.0, alpha(NIGHT, 0.88));
+                c.text(Face::Bold, 16.0, x + CELL - w + 3.0, y + 25.0, INK, &t);
+            }
             if f > 0.0 {
                 c.rect(x, y + CELL + 10.0, CELL, 3.0, FAINT);
                 c.rect(x, y + CELL + 10.0, (CELL * f).max(3.0), 3.0, LAMP);
@@ -760,6 +793,8 @@ impl App {
             }
         }
         c.text(Face::Bold, 24.0, 60.0, y + 8.0, if card.problem.is_some() { WARN } else { LAMP }, &left);
+        let x = 60.0 + c.width(Face::Bold, 24.0, &left) + 16.0;
+        c.text(Face::Plain, 19.0, x, y + 7.0, DIM, &card.kind());
         let started = self.place(&card.name).is_some_and(|p| p.at > 0 && !p.done);
         let mut h = vec![("A", if started { "Carry on" } else { "Listen" }, A), ("X", "Details", X), ("Y", "Add books", Y)];
         if !self.open.is_empty() {
@@ -971,7 +1006,8 @@ impl App {
         let mut y = 420.0;
         let rate = card.rate.max(1) as u64;
         let read = if card.narrator.is_empty() { String::new() } else { format!("Read by {}", card.narrator) };
-        for t in [&card.author, &read, &card.series, &card.year, &long(card.length / rate)] {
+        let file = format!("{}, {}", card.kind(), bytes(card.size));
+        for t in [&card.author, &read, &card.series, &card.year, &long(card.length / rate), &file] {
             if t.is_empty() { continue }
             for l in c.wrap(Face::Plain, 20.0, t, 300.0, 2) {
                 c.text(Face::Plain, 20.0, 100.0, y, DIM, &l);
@@ -1004,7 +1040,40 @@ impl App {
         if self.lines + fit < all.len() {
             c.shade(x, 580.0, room, 50.0, [alpha(rgb(0x10172f), 0.0), alpha(rgb(0x10172f), 0.0), rgb(0x10172f), rgb(0x10172f)]);
         }
-        self.hints(&[("A", "Listen", A), ("Y", "Find details", Y), ("B", "Back", B)]);
+        self.hints(&[("A", "Listen", A), ("Y", "Find details", Y), ("X", "Delete", X), ("B", "Back", B)]);
+    }
+
+    fn delete(&mut self, s: &Shared) {
+        let Some(card) = self.card(&self.about).cloned() else { return self.go(Screen::Library) };
+        self.cover(s, &card, 100.0, 80.0, 300.0, 1.0);
+        let twin = self.cards.iter().find(|o| o.name != card.name && o.title == card.title).map(|o| o.kind());
+        let pick = self.pick;
+        let (x, room) = (450.0, W - 450.0 - 100.0);
+        let c = &mut self.canvas;
+        c.text(Face::Title, 38.0, x, 110.0, INK, "Delete this book?");
+        let mut y = 160.0;
+        for l in c.wrap(Face::Bold, 26.0, &card.title, room, 2) {
+            c.text(Face::Bold, 26.0, x, y, LAMP, &l);
+            y += 34.0;
+        }
+        let mut say = format!("{}, {}\n\nThis deletes the file from the SD card. It can't be undone.\nYour place is kept, in case you add the same file again.", card.kind(), bytes(card.size));
+        if let Some(kind) = twin {
+            say += &format!("\nYour {kind} copy stays.");
+        }
+        for l in c.wrap(Face::Plain, 23.0, &say, room, 9) {
+            c.text(Face::Plain, 23.0, x, y, DIM, &l);
+            y += 32.0;
+        }
+        let mut bx = x;
+        for (i, t) in ["Keep it", "Delete"].into_iter().enumerate() {
+            let w = c.width(Face::Bold, 25.0, t) + 64.0;
+            let on = i == pick;
+            c.round(bx, 440.0, w, 58.0, 29.0, if !on { alpha(FAINT, 0.55) } else if i == 1 { WARN } else { LAMP });
+            c.text(Face::Bold, 25.0, bx + 32.0, 477.0, if on { NIGHT } else { DIM }, t);
+            self.acts.push(([bx, 430.0, w, 78.0], Act::Item(i)));
+            bx += w + 22.0;
+        }
+        self.hints(&[("‹", "", LEFT), ("›", "Choose", RIGHT), ("A", if pick == 1 { "Delete" } else { "Keep it" }, A), ("B", "Back", B)]);
     }
 
     fn find(&mut self) {

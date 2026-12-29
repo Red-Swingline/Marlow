@@ -187,6 +187,8 @@ impl crate::Host for Cut {
     fn open(&self, _: &str) -> Option<NoFile> { None }
     fn load(&self, _: &str) -> Option<alloc::vec::Vec<u8>> { None }
     fn save(&self, _: &str, _: &[u8]) -> bool { true }
+    fn delete_book(&self, _: &str) -> bool { false }
+    fn delete_own(&self, _: &str) {}
     fn micros(&self) -> u64 { self.0.load(core::sync::atomic::Ordering::Relaxed) }
     fn random(&self) -> u64 { 4 }
     fn fetch(&self, _: &str, _: usize) -> Result<alloc::vec::Vec<u8>, alloc::string::String> {
@@ -229,6 +231,8 @@ impl crate::Host for Disk {
         self.1.lock().unwrap().push(k.into());
         true
     }
+    fn delete_book(&self, k: &str) -> bool { self.1.lock().unwrap().push(format!("delete {k}")); true }
+    fn delete_own(&self, k: &str) { self.0.lock().unwrap().remove(k); }
     fn micros(&self) -> u64 { 0 }
     fn random(&self) -> u64 { 4 }
     fn fetch(&self, _: &str, _: usize) -> Result<Vec<u8>, String> { Err("no".into()) }
@@ -376,4 +380,28 @@ fn mp3_tags_give_the_book_its_name_and_chapters() {
     let card = shelf::Card { title: book.title, asin: book.asin, ..Default::default() };
     assert!(meta::searches(&card)[0].contains("/products/B0CW23CC7L?"));
     assert_eq!(shelf::unpack("", &shelf::pack(&card, &[])).unwrap().0, card);
+}
+
+#[test]
+fn deleting_takes_a_choice_and_only_that_book() {
+    use crate::{engine::*, ui::*, Host};
+    let (d, s) = (Disk(Default::default(), Default::default(), 3), Shared::new());
+    let mut app = App::new(&d, &s);
+    while librarian(&s, &d) {}
+    let deleted = |d: &Disk| d.1.lock().unwrap().iter().filter(|x| x.starts_with("delete ")).cloned().collect::<Vec<_>>();
+    let mut press = |k: u32| for held in [k, 0] {
+        app.frame(&s, &d, &Input { held, ..Default::default() });
+        while librarian(&s, &d) {}
+    };
+    press(0);
+    press(RIGHT); // the second book
+    for k in [X, X, A, X, B, X, RIGHT, LEFT, A] { press(k) } // looks, but keeps it each time
+    assert!(deleted(&d).is_empty());
+    for k in [X, RIGHT, A] { press(k) }
+    assert_eq!(deleted(&d), ["delete 1.m4b"]);
+    assert_eq!(s.cards.lock().iter().map(|c| c.name.clone()).collect::<Vec<_>>(), ["0.m4b", "2.m4b"]);
+    // Its card is gone too; the others' stay.
+    assert!(d.load(&crate::shelf::key("1.m4b", 0)).is_none() && d.load(&crate::shelf::key("0.m4b", 0)).is_some());
+    for k in [A, A, B, X] { press(k) } // it is safe to go on
+    assert_eq!(deleted(&d).len(), 1);
 }

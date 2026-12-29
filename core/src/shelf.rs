@@ -93,6 +93,14 @@ pub struct Card {
     pub looked: Looked,
     /// The Audible ID, if the file says.
     pub asin: String,
+    /// Of the file, in bytes. Not kept: it is looked up at each start.
+    pub size: u64,
+}
+impl Card {
+    /// "MP3", from the end of the name.
+    pub fn kind(&self) -> String {
+        self.name.rsplit_once('.').map_or(String::new(), |x| x.1.to_uppercase())
+    }
 }
 
 /// Whether the book's details have been looked up online.
@@ -233,6 +241,7 @@ pub fn unpack(name: &str, b: &[u8]) -> Option<(Card, Vec<u8>)> {
             _ => Looked::NotYet,
         },
         asin,
+        size: 0,
     };
     Some((card, rest.to_vec()))
 }
