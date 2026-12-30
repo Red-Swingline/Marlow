@@ -20,7 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "0.1.0, test 13"
+#define VERSION "0.1.0, test 14"
 #define BOOKS "sdmc:/audiobooks"
 
 typedef struct Marlow Marlow;
@@ -29,6 +29,8 @@ typedef struct {
     float x, y, battery;
     u32 charging;
     u8 ip[4];
+    s32 clock, headset; // minutes after midnight; 0 off, 1 on; below 0 is unknown
+    u32 phones;
 } Input;
 typedef struct { u32 texture, x, y, w, h; const u8 *rgba; } Patch;
 typedef struct { u32 texture, first, count; } Batch;
@@ -70,6 +72,11 @@ int hw_open(const char *path, int how) {
 s64 hw_size(const char *path) {
     struct stat s;
     return stat(path, &s) == 0 ? (s64)s.st_size : -1;
+}
+int hw_folder(const char *path, int make) {
+    struct stat s;
+    if (make) mkdir(path, 0777);
+    return stat(path, &s) == 0 && S_ISDIR(s.st_mode);
 }
 u64 hw_free(void) {
     struct statvfs v;
@@ -292,7 +299,7 @@ static void sound_thread(void *arg) {
 }
 // Buttons on Bluetooth headphones; core/src/headset.rs makes sense of them.
 // The system only takes them if a setting that is off by default is on.
-static bool headset_begin(void) {
+static bool headset_begin(s32 *setting) {
     u8 on = 0;
     u64 size = 0;
     Result r = setsysInitialize();
@@ -300,9 +307,16 @@ static bool headset_begin(void) {
         r = setsysGetSettingsItemValue("bluetooth_debug", "is_av_rc_tg", &on, sizeof on, &size);
         setsysExit();
     }
+    if (hosversionAtLeast(13, 0, 0) && R_SUCCEEDED(r)) *setting = on != 0;
     Result q = hosversionAtLeast(12, 0, 0) ? btdrvInitialize() : 1;
     note("headphone buttons: setting %x, %d; driver %x", r, on, q);
     return R_SUCCEEDED(q);
+}
+// Whether Bluetooth headphones are connected.
+static bool phones(void) {
+    static BtmAudioDevice d[8];
+    s32 n = 0;
+    return R_SUCCEEDED(btmsysGetConnectedAudioDevices(d, 8, &n)) && n > 0;
 }
 static void headset(void) {
     static BtdrvAudioControlButtonState list[15];
@@ -502,9 +516,16 @@ int main(int argc, char **argv) {
     // Beside the sound thread, which may interrupt it at any time.
     run[4] = begin(&t[4], work_thread, (void *)3, 0x80000, 0x28, 1);
 
-    bool awake = false, have_headset = headset_begin();
+    bool awake = false, have_headset, have_btm = false;
     u64 looked = 0, heard = 0;
-    Input in = {.battery = -1};
+    Input in = {.battery = -1, .clock = -1, .headset = -1};
+    have_headset = headset_begin(&in.headset);
+    // Only needed to know when to ask about that setting.
+    if (in.headset == 0) {
+        Result r = btmsysInitialize();
+        have_btm = R_SUCCEEDED(r);
+        note("headphones: btm:sys %x", r);
+    }
     for (bool on = true; on;) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) // this also runs appletMainLoop
@@ -522,6 +543,10 @@ int main(int argc, char **argv) {
             u32 ip = 0, percent;
             if (!have_ip || R_FAILED(nifmGetCurrentIpAddress(&ip))) ip = 0;
             memcpy(in.ip, &ip, 4);
+            time_t clock = time(NULL);
+            struct tm *l = localtime(&clock);
+            in.clock = l ? l->tm_hour * 60 + l->tm_min : -1;
+            in.phones = have_btm && phones();
             PsmChargerType c = 0;
             if (have_psm && R_SUCCEEDED(psmGetBatteryChargePercentage(&percent))) in.battery = percent;
             if (have_psm && R_SUCCEEDED(psmGetChargerType(&c))) in.charging = c != 0;
@@ -565,6 +590,7 @@ int main(int argc, char **argv) {
     appletUnhook(&hook);
     if (have_lbl) lblExit();
     if (have_pl) plExit();
+    if (have_btm) btmsysExit();
     if (have_headset) btdrvExit();
     if (have_psm) psmExit();
     if (have_curl) curl_global_cleanup();

@@ -17,12 +17,14 @@ struct Pc {
     books: PathBuf,
     own: PathBuf,
     start: Instant,
+    /// How many times faster than real its clock goes, for the random presses.
+    pace: u64,
     /// Books opened, own files read, and their bytes: for `marlow shelf`.
     count: [std::sync::atomic::AtomicU64; 3],
 }
 impl Pc {
     fn new(books: PathBuf, own: PathBuf) -> Pc {
-        Pc { books, own, start: Instant::now(), count: Default::default() }
+        Pc { books, own, start: Instant::now(), pace: 1, count: Default::default() }
     }
 }
 impl Host for Pc {
@@ -76,7 +78,7 @@ impl Host for Pc {
         let _ = std::fs::remove_file(self.own.join(key));
     }
     fn micros(&self) -> u64 {
-        self.start.elapsed().as_micros() as u64 + 1_000_000
+        self.start.elapsed().as_micros() as u64 * self.pace + 1_000_000
     }
     fn random(&self) -> u64 {
         use std::hash::{BuildHasher, Hasher};
@@ -92,6 +94,12 @@ impl Host for Pc {
     }
     fn rest(&self) {
         std::thread::sleep(Duration::from_millis(50));
+    }
+    fn settings(&self) -> Option<Vec<u8>> {
+        Some(std::fs::read(self.own.join("system_settings.ini")).unwrap_or_default())
+    }
+    fn save_settings(&self, b: &[u8]) -> bool {
+        std::fs::write(self.own.join("system_settings.ini"), b).is_ok()
     }
 }
 
@@ -202,12 +210,12 @@ fn main() {
     if a.len() == 2 && a[0] == "shelf" {
         let own = PathBuf::from(std::env::var_os("MARLOW_HOME").expect("MARLOW_HOME says where to keep the cards"));
         std::fs::create_dir_all(&own).unwrap();
-        return drill::shelf(&Pc { books: PathBuf::from(&a[1]), own, start: Instant::now(), count: Default::default() });
+        return drill::shelf(&Pc { books: PathBuf::from(&a[1]), own, start: Instant::now(), pace: 1, count: Default::default() });
     }
     if let Some(seed) = match &a[..] { [c, _] if c == "drill" || c == "parts" => Some(0), [c, _, n] if c == "monkey" => n.parse().ok(), _ => None } {
         let own = std::env::temp_dir().join(format!("marlow-drill-{}", std::process::id()));
         std::fs::create_dir_all(&own).unwrap();
-        let host = Pc { books: PathBuf::from(&a[1]), own: own.clone(), start: Instant::now(), count: Default::default() };
+        let host = Pc { books: PathBuf::from(&a[1]), own: own.clone(), start: Instant::now(), pace: 1, count: Default::default() };
         if a[0] == "drill" { drill::drill(&host) } else if a[0] == "parts" { drill::parts(&host) } else { drill::monkey(&host, seed) }
         std::fs::remove_dir_all(own).unwrap();
         return;
@@ -224,7 +232,7 @@ fn main() {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share/marlow")
     });
     std::fs::create_dir_all(&own).unwrap();
-    let host = Arc::new(Pc { books, own, start: Instant::now(), count: Default::default() });
+    let host = Arc::new(Pc { books, own, start: Instant::now(), pace: 1, count: Default::default() });
     let s = Arc::new(Shared::new());
 
     let sdl = sdl2::init().unwrap();
@@ -260,7 +268,7 @@ fn main() {
             }
             let k = events.keyboard_state();
             let held = KEYS.iter().filter(|x| k.is_scancode_pressed(x.0)).fold(0, |h, x| h | x.1);
-            app.frame(&s, &*host, &Input { held, touch, battery: -1.0, charging: false, ip: [127, 0, 0, 1] });
+            app.frame(&s, &*host, &Input { held, touch, battery: -1.0, charging: false, ip: [127, 0, 0, 1], ..Default::default() });
             if let Some((title, was)) = app.ask.take() {
                 let o = std::process::Command::new("zenity").args(["--entry", "--title", &title, "--text", &title, "--entry-text", &was]).output();
                 app.typed(&s, o.ok().filter(|o| o.status.success()).and_then(|o| String::from_utf8(o.stdout).ok()));
@@ -294,15 +302,15 @@ fn tour(app: &mut App, s: &Shared, host: &Pc, show: &mut Show, out: &std::path::
         (0, 1, "loading"), (0, 500, "library"), (RIGHT, 40, "library-next"), (X, 60, "details"), (X, 20, "delete"), (RIGHT, 20, "delete-yes"), (B, 5, ""), (DOWN, 20, "details-down"), (Y, 260, "find"), (B, 10, ""), (B, 10, ""),
         (LEFT, 10, ""), (A, 60, "player-start"), (R, 30, ""), (R, 30, ""), (R, 30, ""), (R, 30, ""), (ZR, 30, ""), (ZR, 30, ""), (Y, 90, "player"),
         (MINUS, 40, "chapters"), (B, 20, ""), (A, 60, "paused"), (B, 60, "library-after"), (Y, 60, "add"), (B, 20, ""),
-        (B, 60, ""), (0, 6, "drag"), (0, 6, "drag-slow"), (0, 30, "back"), (B, 60, ""),
+        (B, 60, ""), (0, 6, "drag"), (0, 6, "drag-slow"), (0, 30, "back"), (0, 70, "headset"), (B, 20, ""), (UP, 20, "options"), (DOWN, 5, ""), (RIGHT, 5, ""), (RIGHT, 20, "options-night"), (B, 10, ""), (DOWN, 5, ""), (0, 1800, ""), (DOWN, 60, "bookmarked"), (MINUS, 10, ""), (R, 20, "bookmarks"), (B, 5, ""), (0, 160, "ended"), (B, 5, ""), (B, 60, ""),
         (R, 90, "by-title"), (ZR, 20, "by-title-skip"), (R, 90, "by-author"), (ZR, 90, "by-author-next"), (R, 90, "by-series"), (0, 90, "search"), (0, 40, "search-none"),
     ];
     for (held, frames, name) in list {
-        match *name { "search" => app.typed(s, Some("winter".into())), "search-none" => app.typed(s, Some("xylophone".into())), _ => {} }
+        match *name { "ended" => { s.play.store(true, Relaxed); s.go(s.now().map_or(0, |n| n.length - 1000)) } "search" => app.typed(s, Some("winter".into())), "search-none" => app.typed(s, Some("xylophone".into())), _ => {} }
         for i in 0..*frames {
             let held = if i < 2 { *held } else { 0 };
             let touch = match *name { "drag" => Some((560.0 + 20.0 * i as f32, 556.0)), "drag-slow" => Some((660.0 + 40.0 * i as f32, 420.0)), _ => None };
-            app.frame(s, host, &Input { held, touch, battery: 71.0, charging: false, ip: [192, 168, 1, 23] });
+            app.frame(s, host, &Input { held, touch, battery: 71.0, charging: false, ip: [192, 168, 1, 23], clock: Some(21 * 60 + 41), headset: Some(false), phones: *name == "headset" });
             show.load(&app.canvas);
             if i + 1 == *frames && !name.is_empty() {
                 show.draw(&app.canvas);

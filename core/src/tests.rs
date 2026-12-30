@@ -129,7 +129,7 @@ fn speed_changes_time_but_not_pitch() {
 #[test]
 fn places_survive_the_trip_and_damage_is_noticed() {
     use crate::shelf::*;
-    let p = |n: &str, at| Place { name: n.into(), at, length: 900, rate: 44100, speed: 125, done: at == 900, turn: 3 };
+    let p = |n: &str, at| Place { name: n.into(), at, length: 900, rate: 44100, speed: 125, boost: 6, done: at == 900, turn: 3 };
     let all = vec![p("Où est Zoé.m4b", 5), p("tab\tin name.m4b", 900)];
     let b = write_places(&all);
     assert_eq!(read_places(&b).unwrap(), all);
@@ -325,7 +325,7 @@ impl crate::Host for Disk {
 #[test]
 fn damaged_places_come_back_from_the_copy() {
     use crate::{shelf::*, Host};
-    let place = |at| Place { name: "a.m4b".into(), at, length: 900, rate: 44100, speed: 100, done: false, turn: 1 };
+    let place = |at| Place { name: "a.m4b".into(), at, length: 900, rate: 44100, speed: 100, boost: 0, done: false, turn: 1 };
     let (old, new) = (write_places(&[place(5)]), write_places(&[place(7)]));
     let d = Disk::default();
     d.save(PLACES, &old);
@@ -522,7 +522,7 @@ fn the_library_in_every_order() {
         card("École", "Zoé Ångström", ""),
         card("A Zebra", "Kurt Vonnegut Jr.", ""),
     ];
-    let place = |i: usize, turn| Place { name: all[i].name.clone(), at: 1, length: 9, rate: 1, speed: 100, done: false, turn };
+    let place = |i: usize, turn| Place { name: all[i].name.clone(), at: 1, length: 9, rate: 1, speed: 100, boost: 0, done: false, turn };
     let places = [place(4, 1), place(0, 2)];
     let show = |by, words: &str| arrange(&all, &places, by, words);
     let titles = |s: &Shelves| s.books.iter().map(|c| c.title.clone()).collect::<Vec<_>>();
@@ -608,7 +608,9 @@ impl crate::Host for Ram {
     }
     fn delete_book(&self, n: &str) -> bool { self.0.lock().unwrap().remove(n).is_some() }
     fn delete_own(&self, k: &str) { self.0.lock().unwrap().remove(&format!("own:{k}")); }
-    fn micros(&self) -> u64 { 0 }
+    fn settings(&self) -> Option<Vec<u8>> { self.load("atmosphere") }
+    fn save_settings(&self, b: &[u8]) -> bool { self.save("atmosphere", b) }
+    fn micros(&self) -> u64 { CLOCK.with(|c| c.get()) }
     fn random(&self) -> u64 { 4 }
     fn fetch(&self, _: &str, _: usize) -> Result<Vec<u8>, String> { Err("no".into()) }
     fn rest(&self) {}
@@ -743,4 +745,297 @@ fn headphone_buttons_are_each_heard_once() {
     let mut n = 0;
     h.look(&[[1, 0], [0, 1]], |_| n += 1);
     assert_eq!(n, 1);
+}
+
+std::thread_local! { static CLOCK: core::cell::Cell<u64> = const { core::cell::Cell::new(0) } }
+
+#[test]
+fn louder_is_never_too_loud() {
+    use crate::limit::Limiter;
+    let sound = |i: usize| {
+        let t = i as f32 / 48000.0;
+        // Quiet speech with sudden shouts.
+        let v = if i / 9000 % 3 == 2 { 0.95 } else { 0.1 };
+        v * libm::sinf(t * 1300.0)
+    };
+    let run = |db: f32| {
+        let mut l = Limiter::default();
+        let mut b: Vec<f32> = (0..96_000).flat_map(|i| [sound(i), -sound(i)]).collect();
+        for p in b.chunks_mut(4096) { l.run(libm::powf(10.0, db / 20.0), p) }
+        b
+    };
+    // Off, it only comes 128 pairs later.
+    let b = run(0.0);
+    assert!((200..96_000).all(|i| b[i * 2] == sound(i - 128)));
+    for db in [3.0, 6.0, 9.0, 12.0] {
+        let b = run(db);
+        assert!(b.iter().all(|x| x.abs() <= 1.0001), "{db}");
+        // Quiet parts are as much louder as was asked, the loud ones still loud.
+        let top = |r: core::ops::Range<usize>| r.map(|i| b[i * 2].abs()).fold(0f32, f32::max);
+        let want = 0.1 * libm::powf(10.0, db / 20.0);
+        assert!((top(4_000..8_000) / want - 1.0).abs() < 0.02, "{db}: {}", top(4_000..8_000));
+        assert!(top(20_000..26_000) > 0.94, "{db}: {}", top(20_000..26_000));
+        // No clicks: it never moves faster than the shouts would if left alone.
+        let step = b.chunks_exact(2).collect::<Vec<_>>().windows(2).enumerate()
+            .filter(|(i, _)| (i + 1) % 9000 != 128) // the test sound itself jumps here
+            .map(|(_, w)| (w[1][0] - w[0][0]).abs()).fold(0f32, f32::max);
+        assert!(step < 1300.0 / 48000.0 * 0.95 * libm::powf(10.0, db / 20.0) * 1.05, "{db}: {step}");
+    }
+}
+
+#[test]
+fn atmospheres_settings_keep_everything_else() {
+    use crate::options::allow_headset as f;
+    let on = "[bluetooth_debug]\nis_av_rc_tg = u8!0x1\n";
+    assert!(f(b"").unwrap().ends_with(on));
+    let old = "; mine\n[usb]\nusb30_force_enabled = u8!0x1";
+    let new = f(old.as_bytes()).unwrap();
+    assert!(new.starts_with(&(String::from(old) + "\n")) && new.ends_with(on), "{new}");
+    // Doing it again changes nothing.
+    assert_eq!(f(new.as_bytes()).unwrap(), new);
+    // The section is there already, with other things and an old value.
+    let old = "[bluetooth_debug]\r\nother = u8!0x1\r\nis_av_rc_tg = u8!0x0\r\n; is_av_rc_tg = note\r\n[z]\r\nis_av_rc_tg = mine\r\n";
+    assert_eq!(f(old.as_bytes()).unwrap(), "[bluetooth_debug]\r\nis_av_rc_tg = u8!0x1\r\nother = u8!0x1\r\n; is_av_rc_tg = note\r\n[z]\r\nis_av_rc_tg = mine\r\n");
+    assert_eq!(f(b"[bluetooth_debug]").unwrap(), on);
+    assert_eq!(f(&[0xff, 0xfe, 0]), None);
+}
+
+#[test]
+fn options_and_bookmarks_survive() {
+    use crate::{options::*, shelf::*};
+    let d = Ram(Default::default(), 0.into());
+    assert_eq!(Options::load(&d), Options::default());
+    let o = Options { night: END, from: 23, to: 7, next: false };
+    crate::Host::save(&d, Options::FILE, o.text().as_bytes());
+    assert_eq!(Options::load(&d), o);
+    crate::Host::save(&d, Options::FILE, b"night=7\nfrom=99\nrubbish\nto=x\n\xff");
+    assert_eq!(Options::load(&d), Options::default());
+    let at = |o: &Options| (0..24).filter(|h| o.is_night(h * 60 + 59)).collect::<Vec<_>>();
+    assert_eq!(at(&o), [0, 1, 2, 3, 4, 5, 6, 23]);
+    assert_eq!(at(&Options { from: 1, to: 3, ..o }), [1, 2]);
+    let m = vec![Mark { name: "A b/".into(), at: 5 }, Mark { name: "ü.m4b".into(), at: u64::MAX }];
+    let b = write_marks(&m);
+    assert_eq!(read_marks(&b).unwrap(), m);
+    assert!((0..b.len()).all(|n| read_marks(&b[..n]).is_none()));
+    // Places from before there was a boost.
+    let p = read_places(b"marlow places 1\n5\t9\t44100\t125\t0\t3\ta.m4b\nend\n").unwrap();
+    assert_eq!((&p[0].name[..], p[0].speed, p[0].turn, p[0].boost), ("a.m4b", 125, 3, 0));
+}
+
+#[test]
+fn the_next_book_is_the_next_one() {
+    use crate::{order, shelf::*};
+    let c = |n: &str, s: &str| alloc::sync::Arc::new(Card { name: n.into(), title: n.into(), series: s.into(), ..Card::default() });
+    let mut all = vec![c("5", "Bobiverse, Book 5"), c("1", "Bobiverse, Book 1"), c("2.mp3", "Bobiverse, Book 2"), c("2.m4b", "bobiverse, Book 2"), c("x", "Other, Book 2"), c("n", "Bobiverse"), c("2.5", "Bobiverse, Book 2.5"), c("a", ""), c("b", "")];
+    let place = |n: &str, turn, done| Place { name: n.into(), at: 1, length: 9, rate: 1, speed: 100, boost: 0, done, turn };
+    let next = |all: &[_], p: &[Place], n: &str| {
+        let c = all.iter().find(|c: &&alloc::sync::Arc<Card>| c.name == n).unwrap();
+        order::next(all, p, c).map(|c| c.name.clone())
+    };
+    assert_eq!(next(&all, &[], "1").as_deref(), Some("2.m4b"));
+    assert_eq!(next(&all, &[place("2.mp3", 4, false)], "1").as_deref(), Some("2.mp3"));
+    // Finished as either kind of file, it is finished.
+    assert_eq!(next(&all, &[place("2.mp3", 4, true)], "1").as_deref(), Some("2.5"));
+    assert_eq!(next(&all, &[], "2.5").as_deref(), Some("5"));
+    for n in ["5", "x", "n", "a"] { assert_eq!(next(&all, &[], n), None, "{n}"); }
+    alloc::sync::Arc::make_mut(&mut all[0]).problem = Some("x");
+    assert_eq!(next(&all, &[], "2.5"), None);
+}
+
+/// The whole app but the threads, with a clock that goes as fast as we like.
+struct Bench { d: Ram, s: crate::engine::Shared, app: crate::ui::App, deck: crate::engine::Deck, feed: crate::feed::Feed<Ram>, input: crate::ui::Input }
+impl Bench {
+    fn new(files: Vec<(&str, Vec<u8>)>) -> Self {
+        CLOCK.with(|c| c.set(1_000_000));
+        let d = Ram(std::sync::Arc::new(std::sync::Mutex::new(files.into_iter().map(|(n, b)| (n.into(), b)).collect())), 0.into());
+        let s = crate::engine::Shared::new();
+        s.online.store(false, core::sync::atomic::Ordering::Relaxed);
+        let app = crate::ui::App::new(&d, &s);
+        let mut b = Bench { d, s, app, deck: Default::default(), feed: Default::default(), input: Default::default() };
+        b.wait(1.0);
+        b
+    }
+    fn wait(&mut self, seconds: f64) {
+        for _ in 0..(seconds * 48000.0 / 2048.0) as usize + 1 {
+            while crate::engine::librarian(&self.s, &self.d) {}
+            while self.feed.step(&self.s, &self.d) {}
+            self.app.frame(&self.s, &self.d, &self.input);
+            self.deck.fill(&self.s, &mut [0; 4096]);
+            CLOCK.with(|c| c.set(c.get() + 42_667));
+        }
+    }
+    fn press(&mut self, k: u32) {
+        self.input.held = k;
+        self.app.frame(&self.s, &self.d, &self.input);
+        self.input.held = 0;
+        self.wait(0.1);
+    }
+    fn open(&self) -> String { self.s.now().map_or(String::new(), |n| n.name.clone()) }
+    fn playing(&self) -> bool { self.s.play.load(core::sync::atomic::Ordering::Relaxed) }
+    fn to_end(&mut self) { let n = self.s.now().unwrap(); self.s.go(n.length - 2 * n.rate as u64); self.wait(4.0) }
+}
+fn series_books() -> Vec<(&'static str, Vec<u8>)> {
+    ["1.mp3", "2.mp3", "3.mp3"].iter().enumerate().map(|(i, n)| {
+        let own = |k: &str, v: &str| (&b"TXXX"[..], format!("\x03{k}\0{v}").into_bytes());
+        let mut b = id3(&[(b"TIT2", format!("\0Book {n}").into_bytes()), own("series", "S"), own("series-part", &format!("{}", i + 1))]);
+        for _ in 0..4000 { b.extend(mp3_frame(5, false)) }
+        (*n, b)
+    }).collect()
+}
+#[test]
+fn a_book_ends_and_the_next_begins() {
+    use crate::ui::*;
+    use core::sync::atomic::Ordering::Relaxed;
+    let mut b = Bench::new(series_books());
+    b.press(A);
+    assert_eq!((b.open(), b.app.screen, b.playing()), ("1.mp3".into(), Screen::Player, true));
+    b.s.boost.store(6, Relaxed);
+    b.press(X); // the screen is dark
+    b.to_end();
+    assert_eq!((b.app.screen, b.playing()), (Screen::Done, false));
+    assert!(b.app.busy(&b.s));
+    b.wait(15.0);
+    assert_eq!((b.open(), b.app.screen, b.playing(), b.app.dark), ("2.mp3".into(), Screen::Player, true, true));
+    assert_eq!(b.s.boost.load(Relaxed), 6);
+    // Nobody saw it, so deleting is offered later, once, and "Keep it" keeps it.
+    b.press(A);
+    assert!(!b.app.dark);
+    b.press(B);
+    assert_eq!(b.app.screen, Screen::Delete);
+    b.press(A);
+    assert_eq!(b.app.screen, Screen::Library);
+    b.press(B); b.press(B);
+    assert_eq!((b.app.screen, b.d.0.lock().unwrap().contains_key("1.mp3")), (Screen::Library, true));
+    b.press(B);
+    // Someone is there: it waits for them.
+    b.to_end();
+    assert_eq!(b.app.screen, Screen::Done);
+    b.press(DOWN);
+    b.wait(30.0);
+    assert_eq!((b.app.screen, b.playing()), (Screen::Done, false));
+    b.press(DOWN); b.press(A);
+    assert_eq!(b.app.screen, Screen::Delete);
+    b.press(RIGHT); b.press(A); b.wait(1.0);
+    assert_eq!((b.app.screen, b.d.0.lock().unwrap().contains_key("2.mp3")), (Screen::Library, false));
+    // The last one has nothing after it, and nothing starts.
+    b.press(A);
+    while b.open() != "3.mp3" { b.press(B); b.press(RIGHT); b.press(A) }
+    b.to_end();
+    b.wait(20.0);
+    assert_eq!((b.app.screen, b.playing()), (Screen::Done, false));
+    b.press(A);
+    assert_eq!(b.app.screen, Screen::Library);
+    assert_eq!(b.d.0.lock().unwrap().keys().filter(|k| !k.starts_with("own:")).count(), 2);
+}
+#[test]
+fn nobody_listening_ends_the_series() {
+    use crate::ui::*;
+    let mut b = Bench::new(series_books());
+    b.press(A);
+    b.press(X);
+    CLOCK.with(|c| c.set(c.get() + 4 * 3600 * 1_000_000));
+    b.to_end();
+    b.wait(20.0);
+    assert_eq!((b.open(), b.app.screen, b.playing()), ("1.mp3".into(), Screen::Done, false));
+}
+#[test]
+fn the_question_about_headphones_comes_once() {
+    use crate::{ui::*, Host};
+    for yes in [false, true] {
+        let mut b = Bench::new(series_books());
+        b.input.headset = Some(false);
+        b.input.phones = true;
+        // No Atmosphere: nothing to ask, ever.
+        b.wait(1.0);
+        assert_eq!(b.app.screen, Screen::Library);
+        b.d.save("atmosphere", b"[usb]\na = u8!0x1\n");
+        b.app = App::new(&b.d, &b.s);
+        b.input.phones = false;
+        b.wait(2.0);
+        assert_eq!(b.app.screen, Screen::Library);
+        b.input.phones = true;
+        b.wait(0.1);
+        assert_eq!(b.app.screen, Screen::Headset);
+        b.press(A); // too soon to be an answer
+        assert_eq!(b.app.screen, Screen::Headset);
+        b.wait(1.0);
+        if yes { b.press(RIGHT) }
+        b.press(A);
+        assert_eq!(b.app.screen, Screen::Library);
+        let text = String::from_utf8(b.d.settings().unwrap()).unwrap();
+        assert_eq!(text.contains("is_av_rc_tg"), yes);
+        assert!(text.starts_with("[usb]\na = u8!0x1\n"));
+        assert_eq!(b.d.load("system_settings.bak").is_some(), yes);
+        // Not again, now or after any number of starts, even if it is still off.
+        for _ in 0..3 {
+            b.wait(5.0);
+            b.press(A); b.wait(2.0); b.press(B); b.wait(2.0);
+            assert!(b.app.screen != Screen::Headset);
+            b.app = App::new(&b.d, &b.s);
+        }
+    }
+    // Leaving while it shows counts as asked too.
+    let mut b = Bench::new(series_books());
+    b.d.save("atmosphere", b"");
+    (b.input.headset, b.input.phones) = (Some(false), true);
+    b.wait(0.1);
+    assert_eq!(b.app.screen, Screen::Headset);
+    b.app = App::new(&b.d, &b.s);
+    b.wait(3.0);
+    assert_eq!(b.app.screen, Screen::Library);
+}
+#[test]
+fn the_night_timer_starts_itself_unless_told_not_to() {
+    use crate::{engine::*, options::Options, ui::*, Host};
+    use core::sync::atomic::Ordering::Relaxed;
+    let mut b = Bench::new(series_books());
+    b.d.save(Options::FILE, b"night=30\nfrom=21\nto=6\nnext=1\n");
+    b.app = App::new(&b.d, &b.s);
+    let left = |b: &Bench| b.s.sleep.load(Relaxed);
+    b.input.clock = Some(20 * 60 + 59);
+    b.wait(0.5);
+    b.press(A);
+    b.wait(1.0);
+    assert_eq!(left(&b), NO_TIMER);
+    b.input.clock = Some(21 * 60);
+    b.wait(1.0);
+    assert!((29 * 60 * 48_000..30 * 60 * 48_000).contains(&left(&b)));
+    // It stops; whoever is still awake gets another one.
+    b.s.sleep.store(48_000, Relaxed);
+    b.wait(2.0);
+    assert!(!b.playing());
+    b.press(A);
+    b.wait(1.0);
+    assert!(b.playing() && left(&b) > 29 * 60 * 48_000);
+    // Turned off, it stays off until the next night.
+    while left(&b) != NO_TIMER { b.press(Y) }
+    b.wait(5.0);
+    assert_eq!(left(&b), NO_TIMER);
+    b.input.clock = Some(12 * 60);
+    b.wait(1.0);
+    b.input.clock = Some(23 * 60);
+    b.wait(1.0);
+    assert!(left(&b) > 0);
+}
+#[test]
+fn bookmarks_are_kept_and_found() {
+    use crate::{options::*, ui::*, Host};
+    let mut b = Bench::new(series_books());
+    b.press(A);
+    b.wait(5.0);
+    b.press(DOWN); b.press(DOWN); // one, as it is the same place
+    b.wait(6.0);
+    b.press(DOWN);
+    let saved = |b: &Bench| read_marks(&b.d.load(MARKS).unwrap()).unwrap();
+    let all = saved(&b);
+    assert_eq!(all.len(), 2);
+    b.wait(20.0);
+    b.press(MINUS); b.press(R); b.press(A);
+    assert_eq!(b.app.screen, Screen::Player);
+    let at = b.s.at.load(core::sync::atomic::Ordering::Relaxed);
+    assert!(at.abs_diff(all[0].at) < 44_100, "{at} {}", all[0].at);
+    b.press(MINUS); b.press(R); b.press(X);
+    assert_eq!(saved(&b), all[1..]);
+    b.press(Y);
+    assert_eq!(saved(&b).len(), 2);
 }

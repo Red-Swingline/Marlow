@@ -5,6 +5,7 @@ use crate::{
     draw::*,
     engine::*,
     meta::{self, Found},
+    options::{self, Mark, Options, END, NIGHTS},
     order::{self, By, Shelves, HEAD, ROW},
     shelf::{self, Card, Looked, Place, COVER},
     Host,
@@ -46,6 +47,12 @@ const GRID_X: f32 = 432.0;
 const GRID_Y: f32 = 112.0;
 /// How long the way back is offered after a jump.
 const BACK: u64 = 20_000_000;
+/// How long before the next book starts by itself.
+const PAUSE: u64 = 15_000_000;
+/// It doesn't if nobody has touched anything for so long.
+const ASLEEP: u64 = 3 * 3600 * 1_000_000;
+/// Remembers that the question about headphones was asked.
+const ASKED: &str = "headset.txt";
 const ROAD: f32 = 556.0;
 const ROAD_X: f32 = 100.0;
 const ROAD_W: f32 = 1020.0;
@@ -58,6 +65,12 @@ pub struct Input {
     pub battery: f32,
     pub charging: bool,
     pub ip: [u8; 4],
+    /// Minutes after midnight, if the machine knows.
+    pub clock: Option<u32>,
+    /// Whether the system passes on the buttons of headphones, if it can say.
+    pub headset: Option<bool>,
+    /// Bluetooth headphones are connected.
+    pub phones: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -69,6 +82,28 @@ pub enum Screen {
     Delete,
     Find,
     Add,
+    Options,
+    /// A book has ended.
+    Done,
+    /// May we turn on the buttons of headphones?
+    Headset,
+}
+
+/// What can be done after a book.
+#[derive(Clone, Copy, PartialEq)]
+enum After {
+    Next,
+    Delete,
+    Library,
+}
+
+/// The book that has just ended.
+struct Finished {
+    name: String,
+    next: Option<Arc<Card>>,
+    at: u64,
+    /// The next one starts by itself soon.
+    counting: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -78,6 +113,18 @@ enum Act {
     /// A way to lay out the library.
     Tab(By),
     Road,
+}
+
+/// The lines of the options screen.
+#[derive(Clone, Copy, PartialEq)]
+enum Row {
+    Boost,
+    Night,
+    From,
+    To,
+    Next,
+    Headset,
+    About,
 }
 
 /// Room for one cover.
@@ -118,6 +165,25 @@ pub struct App {
     open: String,
     paused_at: u64,
     headset: Headset,
+    options: Options,
+    marks: Vec<Mark>,
+    /// The chapters screen shows the bookmarks.
+    marked: bool,
+    finished: Option<Finished>,
+    was_ended: bool,
+    /// A finished book that may be deleted, to ask about once.
+    offer: Option<String>,
+    /// The delete screen was opened to ask that, or after a book.
+    offering: bool,
+    /// The night timer was turned off for this night.
+    night_off: bool,
+    /// When this screen came.
+    shown: u64,
+    /// When someone last did anything.
+    touched: u64,
+    /// Not asked yet about the buttons of headphones, and changed since the start.
+    ask_headset: bool,
+    headset_set: bool,
     note: Option<(String, u64)>,
     // Lists on the other screens
     pick: usize,
@@ -156,6 +222,13 @@ fn long(seconds: u64) -> String {
         (h, 0) => format!("{h} h"),
         (h, m) => format!("{h} h {m} min"),
     }
+}
+/// A choice of the night timer.
+fn night(minutes: u32) -> String {
+    if minutes == END { "end of chapter".into() } else { format!("{minutes} min") }
+}
+fn hour(h: u32) -> String {
+    format!("{} {}", (h + 11) % 12 + 1, if h < 12 { "AM" } else { "PM" })
 }
 fn bytes(n: u64) -> String {
     if n >= 1_000_000_000 { format!("{:.1} GB", n as f64 / 1e9) } else { format!("{} MB", (n / 1_000_000).max(1)) }
@@ -199,6 +272,18 @@ impl App {
             open: String::new(),
             paused_at: 0,
             headset: Headset::default(),
+            options: Options::load(host),
+            marks: shelf::load_whole(host, options::MARKS, options::read_marks),
+            marked: false,
+            finished: None,
+            was_ended: false,
+            offer: None,
+            offering: false,
+            night_off: false,
+            shown: 0,
+            touched: 0,
+            ask_headset: host.load(ASKED).is_none(),
+            headset_set: false,
             note: None,
             pick: 0,
             lines: 0,
@@ -224,7 +309,7 @@ impl App {
 
     /// Whether anything needs the machine kept awake.
     pub fn busy(&self, s: &Shared) -> bool {
-        s.play.load(Relaxed) || s.web_on.load(Relaxed)
+        s.play.load(Relaxed) || s.web_on.load(Relaxed) || self.finished.as_ref().is_some_and(|f| f.counting)
     }
     /// Nothing is moving quickly, so fewer frames will do.
     pub fn calm(&self) -> bool {
@@ -261,10 +346,10 @@ impl App {
     /// Copies where the sound thread is into the open book's place.
     fn note_place(&mut self, s: &Shared) {
         let Some(now) = s.now().filter(|n| n.name == self.open) else { return };
-        let (at, speed) = (s.at.load(Relaxed).min(now.length), s.speed.load(Relaxed));
+        let (at, speed, boost) = (s.at.load(Relaxed).min(now.length), s.speed.load(Relaxed), s.boost.load(Relaxed));
         let done = s.ended.load(Relaxed) || at + 20 * now.rate as u64 >= now.length;
         if let Some(p) = self.places.iter_mut().find(|p| p.name == self.open) {
-            let new = Place { at, speed, done, length: now.length, rate: now.rate, ..p.clone() };
+            let new = Place { at, speed, boost, done, length: now.length, rate: now.rate, ..p.clone() };
             if new != *p {
                 *p = new;
                 self.unsaved = true;
@@ -282,6 +367,13 @@ impl App {
         self.note_place(s);
         *s.places.lock() = None;
         host.save(shelf::PLACES, &shelf::write_places(&self.places));
+        let marks = s.marks.lock().take();
+        if let Some(b) = marks {
+            host.save(options::MARKS, &b);
+        }
+        if self.screen == Screen::Options {
+            host.save(Options::FILE, self.options.text().as_bytes());
+        }
     }
 
     /// Lays the library out again, staying on the same book.
@@ -318,7 +410,7 @@ impl App {
             let turn = self.places.iter().map(|p| p.turn).max().unwrap_or(0) + 1;
             let speed = s.speed.load(Relaxed);
             let i = self.places.iter().position(|p| p.name == name).unwrap_or_else(|| {
-                self.places.push(Place { name: name.into(), at: 0, length: card.length, rate: card.rate.max(1), speed, done: false, turn });
+                self.places.push(Place { name: name.into(), at: 0, length: card.length, rate: card.rate.max(1), speed, boost: 0, done: false, turn });
                 self.places.len() - 1
             });
             let p = &mut self.places[i];
@@ -328,8 +420,9 @@ impl App {
             p.turn = turn;
             // A few seconds back, to pick up the thread.
             s.speed.store(p.speed, Relaxed);
+            s.boost.store(p.boost, Relaxed);
             s.open(name, p.at.saturating_sub(5 * p.rate as u64));
-            self.back = None;
+            (self.back, self.finished, self.was_ended) = (None, None, false);
             self.open = name.into();
             self.unsaved = true;
             self.save(s);
@@ -340,6 +433,12 @@ impl App {
 
     fn go(&mut self, to: Screen) {
         if to == Screen::Library {
+            // A book ended with nobody looking: ask now, once.
+            let offer = self.offer.take_if(|n| *n != self.open).filter(|n| self.card(n).is_some());
+            if let Some(n) = offer {
+                self.arrange();
+                return self.ask_delete(n);
+            }
             // Forget which one was picked: the current book is first again.
             if self.screen == Screen::Player {
                 self.arrange();
@@ -347,6 +446,90 @@ impl App {
             }
         }
         (self.screen, self.pick, self.lines, self.scroll) = (to, 0, 0, 0.0);
+        self.shown = self.now;
+    }
+
+    /// Whether to delete a book that has ended.
+    fn ask_delete(&mut self, name: String) {
+        self.about = name;
+        self.go(Screen::Delete);
+        self.offering = true;
+    }
+
+    /// The open book has just come to its end.
+    fn finish(&mut self, s: &Shared) {
+        let Some(card) = self.card(&self.open).cloned() else { return };
+        self.note_place(s);
+        self.save(s);
+        let next = order::next(&self.cards, &self.places, &card);
+        // Only where it isn't in the way of something else.
+        let here = self.dark || matches!(self.screen, Screen::Player | Screen::Chapters | Screen::Options);
+        let counting = here && next.is_some() && self.options.next && self.now - self.touched < ASLEEP;
+        self.offer = Some(card.name.clone());
+        self.finished = Some(Finished { name: card.name.clone(), next, at: self.now, counting });
+        if here {
+            self.go(Screen::Done);
+        } else {
+            self.note = Some((format!("Finished: {}", card.title), self.now));
+        }
+    }
+    fn after(&self) -> Vec<After> {
+        match &self.finished {
+            Some(Finished { next: Some(_), .. }) => vec![After::Next, After::Library, After::Delete],
+            _ => vec![After::Library, After::Delete],
+        }
+    }
+    fn play_next(&mut self, s: &Shared) {
+        let Some(next) = self.finished.as_ref().and_then(|f| f.next.clone()) else { return };
+        // A series is mostly read by the same voice, recorded as loudly.
+        let (new, boost) = (self.place(&next.name).is_none(), s.boost.load(Relaxed));
+        self.start(s, &next.name);
+        if new {
+            s.boost.store(boost, Relaxed);
+        }
+    }
+
+    /// Starts the night's sleep timer if it is time for it.
+    fn night(&mut self, s: &Shared) {
+        let Some(clock) = self.input.clock.filter(|_| self.options.night != 0) else { return };
+        if !self.options.is_night(clock) {
+            self.night_off = false;
+        } else if !self.night_off && s.play.load(Relaxed) && s.sleep.load(Relaxed) == NO_TIMER {
+            let m = self.options.night;
+            s.sleep.store(if m == END { CHAPTER_END } else { m as i64 * 60 * 48_000 }, Relaxed);
+            self.note = Some((format!("Good night. Sleep timer: {}.", night(m)), self.now));
+        }
+    }
+
+    fn bookmark(&mut self, s: &Shared) {
+        let Some(now) = s.now() else { return };
+        let (at, near) = (s.at.load(Relaxed).min(now.length), 3 * now.rate as u64);
+        let t = clock(at / now.rate.max(1) as u64);
+        if !self.marks.iter().any(|m| m.name == now.name && m.at.abs_diff(at) < near) {
+            self.marks.push(Mark { name: now.name.clone(), at });
+            self.save_marks(s);
+        }
+        self.note = Some((format!("Bookmark at {t}"), self.now));
+    }
+    fn save_marks(&self, s: &Shared) {
+        *s.marks.lock() = Some(options::write_marks(&self.marks));
+    }
+    /// The open book's bookmarks in order, as places in `marks`.
+    fn marks_here(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..self.marks.len()).filter(|i| self.marks[*i].name == self.open).collect();
+        v.sort_by_key(|i| self.marks[*i].at);
+        v
+    }
+
+    /// Turns the buttons of headphones on, from the next start of the Switch.
+    fn allow_headset(&mut self, host: &impl Host) {
+        let ok = host.settings().and_then(|b| {
+            let new = options::allow_headset(&b)?;
+            (b.is_empty() || host.save("system_settings.bak", &b)).then_some(())?;
+            host.save_settings(new.as_bytes()).then_some(())
+        });
+        self.headset_set = ok.is_some();
+        self.note = Some((if ok.is_some() { "Done. Restart the Switch to finish." } else { "Couldn't change Atmosphère's settings file." }.into(), self.now));
     }
 
     /// Goes somewhere in the book, and remembers where from. Of several jumps
@@ -365,6 +548,9 @@ impl App {
     pub fn headset(&mut self, s: &Shared, list: &[[u64; 2]]) {
         let mut all = Vec::new();
         self.headset.look(list, |p| all.push(p));
+        if !all.is_empty() {
+            self.touched = self.now;
+        }
         for p in all {
             if s.now().is_none() {
                 continue;
@@ -379,6 +565,9 @@ impl App {
 
     fn toggle(&mut self, s: &Shared) {
         if s.ended.load(Relaxed) {
+            if self.finished.as_ref().is_some_and(|f| f.next.is_some()) {
+                return self.play_next(s);
+            }
             let name = self.open.clone();
             return self.start(s, &name);
         }
@@ -391,7 +580,7 @@ impl App {
         }
     }
 
-    fn sleep_next(&self, s: &Shared) {
+    fn sleep_next(&mut self, s: &Shared) {
         let m = 60 * 48_000;
         let left = s.sleep.load(Relaxed);
         let next = match left {
@@ -400,6 +589,7 @@ impl App {
             l => [15, 30, 45, 60].iter().map(|x| x * m).find(|x| *x > l + m / 2).unwrap_or(CHAPTER_END),
         };
         s.sleep.store(next, Relaxed);
+        self.night_off = next == NO_TIMER;
     }
 
     fn details(&mut self, name: &str, from: Screen) {
@@ -410,6 +600,10 @@ impl App {
 
     fn press(&mut self, s: &Shared, host: &impl Host, k: u32) {
         let step = |n: usize, len: usize, down: bool| if down { (n + 1).min(len.saturating_sub(1)) } else { n.saturating_sub(1) };
+        // These come by themselves; a press meant for something else is no answer.
+        if matches!(self.screen, Screen::Done | Screen::Headset) && self.now - self.shown < 700_000 {
+            return;
+        }
         match self.screen {
             Screen::Library => {
                 let n = self.shelves.books.len();
@@ -469,15 +663,44 @@ impl App {
                     X => self.dark = true,
                     MINUS => {
                         self.go(Screen::Chapters);
+                        self.marked = false;
                         self.pick = s.now().map_or(0, |n| n.chapter_at(s.at.load(Relaxed)));
                     }
-                    UP => { let n = self.open.clone(); self.details(&n, Screen::Player) }
+                    UP => self.go(Screen::Options),
                     DOWN => if let Some(to) = self.way_back() {
                         // Pressed again, it goes there once more.
                         self.back = Some((s.at.load(Relaxed), self.now));
                         s.go(to);
+                    } else {
+                        self.bookmark(s);
                     },
                     PLUS => self.quit = true,
+                    _ => {}
+                }
+            }
+            Screen::Chapters if matches!(k, L | R) => {
+                self.marked = !self.marked;
+                self.pick = if self.marked { 0 } else { s.now().map_or(0, |n| n.chapter_at(s.at.load(Relaxed))) };
+            }
+            Screen::Chapters if self.marked => {
+                let all = self.marks_here();
+                let mark = all.get(self.pick).copied();
+                match k {
+                    UP | DOWN => self.pick = step(self.pick, all.len(), k == DOWN),
+                    LEFT => self.pick = self.pick.saturating_sub(8),
+                    RIGHT => self.pick = (self.pick + 8).min(all.len().saturating_sub(1)),
+                    A => if let Some(i) = mark {
+                        let at = self.marks[i].at;
+                        self.jump(s, at);
+                        self.go(Screen::Player);
+                    },
+                    X => if let Some(i) = mark {
+                        self.marks.remove(i);
+                        self.save_marks(s);
+                        self.pick = self.pick.min(all.len().saturating_sub(2));
+                    },
+                    Y => self.bookmark(s),
+                    B | MINUS => self.go(Screen::Player),
                     _ => {}
                 }
             }
@@ -504,7 +727,7 @@ impl App {
                     self.go(Screen::Find);
                     self.search(s, meta::ask_for(&c));
                 },
-                X => self.screen = Screen::Delete,
+                X => (self.screen, self.offering) = (Screen::Delete, false),
                 _ => {}
             },
             // Starts on "Keep it", so nothing goes by pressing one button twice.
@@ -521,9 +744,56 @@ impl App {
                     s.erase(&name, close);
                     self.go(Screen::Library);
                 }
+                A | B if self.offering => self.go(Screen::Library),
                 A | B => (self.screen, self.pick) = (Screen::Details, 0),
                 _ => {}
             },
+            Screen::Done => {
+                let all = self.after();
+                match k {
+                    UP | DOWN => self.pick = step(self.pick, all.len(), k == DOWN),
+                    A => {
+                        self.offer = None;
+                        match all[self.pick.min(all.len() - 1)] {
+                            After::Next => self.play_next(s),
+                            After::Library => self.leave(),
+                            After::Delete => {
+                                let name = self.finished.as_ref().map(|f| f.name.clone()).unwrap_or_default();
+                                self.ask_delete(name);
+                            }
+                        }
+                    }
+                    B => {
+                        self.offer = None;
+                        self.leave();
+                    }
+                    PLUS => self.quit = true,
+                    _ => {}
+                }
+            }
+            Screen::Headset => match k {
+                LEFT | RIGHT => self.pick = (k == RIGHT) as usize,
+                A | B => {
+                    if k == A && self.pick == 1 {
+                        self.allow_headset(host);
+                    }
+                    self.go(self.from);
+                }
+                _ => {}
+            },
+            Screen::Options => {
+                let rows = self.rows();
+                let row = rows[self.pick.min(rows.len() - 1)];
+                match k {
+                    UP | DOWN => self.pick = step(self.pick, rows.len(), k == DOWN),
+                    LEFT | RIGHT | A => self.set(s, host, row, k),
+                    B => {
+                        host.save(Options::FILE, self.options.text().as_bytes());
+                        self.go(Screen::Player);
+                    }
+                    _ => {}
+                }
+            }
             Screen::Find => match k {
                 UP | DOWN => self.pick = step(self.pick, self.hits.as_ref().and_then(|h| h.as_ref().ok()).map_or(0, |h| h.len()), k == DOWN),
                 A => if let Some(Ok(h)) = &self.hits {
@@ -553,12 +823,66 @@ impl App {
         }
     }
 
+    /// From the end of a book back to the library, where the next one is picked.
+    fn leave(&mut self) {
+        let next = self.finished.as_ref().and_then(|f| f.next.as_ref().map(|c| c.name.clone()));
+        self.go(Screen::Library);
+        self.arrange();
+        self.focus = next.and_then(|n| self.find_book(&n)).or(self.find_book(&self.open)).unwrap_or(0);
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        let mut v = vec![Row::Boost, Row::Night];
+        if self.options.night != 0 {
+            v.extend([Row::From, Row::To]);
+        }
+        v.push(Row::Next);
+        if self.input.headset.is_some() {
+            v.push(Row::Headset);
+        }
+        v.push(Row::About);
+        v
+    }
+    fn set(&mut self, s: &Shared, host: &impl Host, row: Row, k: u32) {
+        // A goes on and starts again at the end; the arrows stop there.
+        let turn = |i: usize, n: usize| match k {
+            LEFT => i.saturating_sub(1),
+            RIGHT => (i + 1).min(n - 1),
+            _ => (i + 1) % n,
+        };
+        let hour = |h: u32| (h + if k == LEFT { 23 } else { 1 }) % 24;
+        let o = &mut self.options;
+        match row {
+            Row::Boost => {
+                let i = turn(s.boost.load(Relaxed) as usize / 3, 5);
+                s.boost.store(i as u32 * 3, Relaxed);
+            }
+            Row::Night => {
+                let i = NIGHTS.iter().position(|n| *n == o.night).unwrap_or(0);
+                o.night = NIGHTS[turn(i, NIGHTS.len())];
+                self.night_off = false;
+            }
+            Row::From => o.from = hour(o.from),
+            Row::To => o.to = hour(o.to),
+            Row::Next => o.next = !o.next,
+            Row::Headset => if k == A && self.input.headset == Some(false) && !self.headset_set {
+                self.go(Screen::Headset);
+                self.from = Screen::Options;
+            },
+            Row::About => if k == A {
+                host.save(Options::FILE, o.text().as_bytes());
+                let n = self.open.clone();
+                self.details(&n, Screen::Player);
+            },
+        }
+    }
+
     fn act(&mut self, s: &Shared, host: &impl Host, a: Act) {
         match (a, self.screen) {
             (Act::Key(k), _) => self.press(s, host, k),
             // The first tap chooses, the second one opens.
             (Act::Item(i), Screen::Library) if i != self.focus => self.focus = i,
-            (Act::Item(i), Screen::Find | Screen::Delete) if i != self.pick => self.pick = i,
+            (Act::Item(i), Screen::Find | Screen::Delete | Screen::Options | Screen::Done | Screen::Headset) if i != self.pick => self.pick = i,
             (Act::Item(i), Screen::Chapters) => { self.pick = i; self.press(s, host, A) }
             (Act::Tab(by), _) => self.view(host, by),
             (Act::Item(_), _) => self.press(s, host, A),
@@ -578,7 +902,7 @@ impl App {
         self.was = i.held;
         let started = i.touch.is_some() && self.touching.is_none();
         if down != 0 || i.touch.is_some() {
-            self.moved = self.now;
+            (self.moved, self.touched) = (self.now, self.now);
         }
         if self.dark {
             // The press that wakes the screen does nothing else.
@@ -587,6 +911,12 @@ impl App {
             }
             self.touching = i.touch.map(|t| (t, t, true));
             return;
+        }
+        if down != 0 || started {
+            // Someone is there, and will choose.
+            if let Some(f) = &mut self.finished {
+                f.counting = false;
+            }
         }
         for b in 0..14 {
             if down >> b & 1 != 0 {
@@ -639,7 +969,7 @@ impl App {
             self.scroll -= rows as f32 * row;
             match self.screen {
                 Screen::Library => self.focus = self.shelves.down(self.focus, rows),
-                Screen::Delete => {}
+                Screen::Delete | Screen::Done | Screen::Headset => {}
                 _ => self.pick = (self.pick as i32 + rows).max(0) as usize,
             }
         }
@@ -687,7 +1017,31 @@ impl App {
             }
         }
 
+        // The one time this is asked: when headphones are first there.
+        let asking = self.ask_headset && input.phones && input.headset == Some(false);
+        if asking && !self.dark && self.touching.is_none() && input.touch.is_none() && input.held == 0 && matches!(self.screen, Screen::Library | Screen::Player) {
+            self.ask_headset = false;
+            if host.settings().is_some() {
+                host.save(ASKED, b"asked");
+                let from = self.screen;
+                (self.screen, self.pick, self.from, self.shown) = (Screen::Headset, 0, from, self.now);
+                self.acts.clear();
+                self.moved = self.now;
+            }
+        }
         self.hands(s, host);
+        let ended = s.ended.load(Relaxed) && !self.open.is_empty();
+        if ended && !self.was_ended {
+            self.finish(s);
+        }
+        self.was_ended = ended;
+        if self.finished.as_ref().is_some_and(|f| f.counting && self.now - f.at > PAUSE) {
+            self.play_next(s);
+        }
+        // Not while it is being set.
+        if self.screen != Screen::Options {
+            self.night(s);
+        }
         let playing = s.play.load(Relaxed);
         if s.slept.swap(false, Relaxed) {
             self.paused_at = self.now;
@@ -716,6 +1070,9 @@ impl App {
             Screen::Delete => self.delete(s),
             Screen::Find => self.find(),
             Screen::Add => self.add(s),
+            Screen::Options => self.settings(s),
+            Screen::Done => self.done(s),
+            Screen::Headset => self.may_we(),
         }
         self.tidy_wants(s);
         if let Some((t, at)) = &self.note {
@@ -1175,18 +1532,29 @@ impl App {
         // What is set: speed and the sleep timer.
         let sleep = match s.sleep.load(Relaxed) {
             NO_TIMER => None,
-            CHAPTER_END => Some(String::from("Sleep at the end of this chapter")),
+            CHAPTER_END => Some(String::from("Sleep at chapter end")),
             l => Some(format!("Sleep in {}", if l < 60 * 48_000 { clock(l as u64 / 48_000) } else { long(l as u64 / 48_000) })),
         };
+        let boost = s.boost.load(Relaxed);
         let mut cx = x;
         for (t, on, key) in [
             (format!("{}.{}×", speed / 100, speed / 10 % 10), speed != 100, ZR),
             (sleep.clone().unwrap_or("No sleep timer".into()), sleep.is_some(), Y),
             (if playing { "Playing".into() } else if s.ended.load(Relaxed) { "Finished".into() } else { "Paused".into() }, !playing, A),
+            (if boost > 0 { format!("+{boost} dB") } else { String::new() }, true, UP),
+            ("Options".into(), false, UP),
         ] {
-            let w = c.width(Face::Bold, 19.0, &t) + 30.0;
+            if t.is_empty() {
+                continue;
+            }
+            // The way to the options is the only one that says which button.
+            let mark = if t == "Options" { 20.0 } else { 0.0 };
+            let w = c.width(Face::Bold, 19.0, &t) + 30.0 + mark;
             c.round(cx, 372.0, w, 34.0, 17.0, if on { alpha(LAMP, 0.2) } else { alpha(FAINT, 0.55) });
-            c.text(Face::Bold, 19.0, cx + 15.0, 395.5, if on { LAMP } else { DIM }, &t);
+            if mark > 0.0 {
+                c.shape(&[(cx + 14.0, 393.0), (cx + 28.0, 393.0), (cx + 21.0, 384.0)], DIM);
+            }
+            c.text(Face::Bold, 19.0, cx + 15.0 + mark, 395.5, if on { LAMP } else { DIM }, &t);
             self.acts.push(([cx - 5.0, 360.0, w + 10.0, 58.0], Act::Key(key)));
             cx += w + 12.0;
         }
@@ -1217,7 +1585,21 @@ impl App {
             c.shape(&[(bx + 20.0, ROAD + 37.0), (bx + 36.0, ROAD + 37.0), (bx + 28.0, ROAD + 48.0)], alpha(LAMP, a));
             c.text(Face::Bold, 20.0, bx + 50.0, ROAD + 49.0, alpha(INK, a), &t);
             self.acts.push(([bx - 10.0, ROAD + 36.0, w + 20.0, 46.0], Act::Key(DOWN)));
+        } else if now.is_some() && self.note.is_none() {
+            let w = c.width(Face::Bold, 18.0, "Bookmark") + 58.0;
+            let bx = (W - w) / 2.0;
+            c.shape(&[(bx + 14.0, ROAD + 34.0), (bx + 28.0, ROAD + 34.0), (bx + 21.0, ROAD + 43.0)], DIM);
+            c.text(Face::Bold, 18.0, bx + 40.0, ROAD + 45.0, DIM, "Bookmark");
+            self.acts.push(([bx - 10.0, ROAD + 36.0, w + 20.0, 46.0], Act::Key(DOWN)));
         }
+        // Bookmarks are flags beside the road.
+        for i in self.marks_here() {
+            let x = ROAD_X + ROAD_W * (self.marks[i].at as f64 / len as f64) as f32;
+            let c = &mut self.canvas;
+            c.rect(x - 1.0, ROAD + 3.0, 2.0, 15.0, LAMP);
+            c.shape(&[(x, ROAD + 8.0), (x + 9.0, ROAD + 12.5), (x, ROAD + 17.0)], LAMP);
+        }
+        let c = &mut self.canvas;
         c.text(Face::Bold, 22.0, ROAD_X, ROAD + 46.0, INK, &clock(at / rate));
         let t = format!("{} to go", long(len.saturating_sub(at) / rate * 100 / speed));
         let t = if s.ended.load(Relaxed) { "Home.".into() } else { t };
@@ -1239,7 +1621,21 @@ impl App {
     fn chapters(&mut self, s: &Shared) {
         let Some(n) = s.now() else { return self.go(Screen::Player) };
         let title = self.card(&n.name).map(|c| c.title.clone()).unwrap_or_default();
-        self.heading("Chapters", &title);
+        self.heading(if self.marked { "Bookmarks" } else { "Chapters" }, &title);
+        let mut tx = W - 330.0;
+        for (t, on) in [("Chapters", !self.marked), ("Bookmarks", self.marked)] {
+            let c = &mut self.canvas;
+            let w = c.width(Face::Bold, 19.0, t) + 30.0;
+            c.round(tx, 50.0, w, 34.0, 17.0, if on { LAMP } else { alpha(FAINT, 0.55) });
+            c.text(Face::Bold, 19.0, tx + 15.0, 73.5, if on { NIGHT } else { DIM }, t);
+            if !on {
+                self.acts.push(([tx, 36.0, w, 62.0], Act::Key(R)));
+            }
+            tx += w + 10.0;
+        }
+        if self.marked {
+            return self.bookmarks(&n);
+        }
         let here = n.chapter_at(s.at.load(Relaxed));
         self.pick = self.pick.min(n.chapters.len() - 1);
         let top = self.pick.saturating_sub(4).min(n.chapters.len().saturating_sub(8));
@@ -1259,7 +1655,163 @@ impl App {
             c.text(Face::Plain, 22.0, W - 108.0 - c.width(Face::Plain, 22.0, &t), y + 36.0, DIM, &t);
             self.acts.push(([84.0, y, W - 168.0, 61.0], Act::Item(i)));
         }
-        self.hints(&[("A", "Go there", A), ("‹", "", LEFT), ("›", "Page", RIGHT), ("B", "Back", B)]);
+        self.hints(&[("A", "Go there", A), ("‹", "", LEFT), ("›", "Page", RIGHT), ("L", "", L), ("R", "Bookmarks", R), ("B", "Back", B)]);
+    }
+
+    fn bookmarks(&mut self, n: &Now) {
+        let all = self.marks_here();
+        self.pick = self.pick.min(all.len().saturating_sub(1));
+        let top = self.pick.saturating_sub(4).min(all.len().saturating_sub(8));
+        for (row, i) in (top..all.len().min(top + 8)).enumerate() {
+            let y = 144.0 + row as f32 * 61.0;
+            let at = self.marks[all[i]].at.min(n.length);
+            let c = &mut self.canvas;
+            if i == self.pick {
+                c.round(84.0, y, W - 168.0, 55.0, 8.0, alpha(DUSK, 1.0));
+                c.rect(84.0, y + 10.0, 4.0, 35.0, LAMP);
+            }
+            let k = n.chapter_at(at);
+            let name = &n.chapters[k].title;
+            let name = if name.is_empty() { format!("Part {}", k + 1) } else { name.clone() };
+            let rate = n.rate.max(1) as u64;
+            let name = if n.chapters.len() < 2 { String::from("Bookmark") } else { format!("{name}, {} in", clock((at - n.chapters[k].start) / rate)) };
+            let name = c.clip(Face::Plain, 25.0, &name, 860.0);
+            c.text(Face::Plain, 25.0, 108.0, y + 36.0, INK, &name);
+            let t = clock(at / rate);
+            c.text(Face::Plain, 22.0, W - 108.0 - c.width(Face::Plain, 22.0, &t), y + 36.0, DIM, &t);
+            self.acts.push(([84.0, y, W - 168.0, 61.0], Act::Item(i)));
+        }
+        if all.is_empty() {
+            self.canvas.text(Face::Plain, 25.0, 100.0, 200.0, DIM, "None in this book yet. Press Y here, or Down while listening.");
+            return self.hints(&[("Y", "Add one here", Y), ("L", "", L), ("R", "Chapters", R), ("B", "Back", B)]);
+        }
+        self.hints(&[("A", "Go there", A), ("X", "Remove", X), ("Y", "Add one here", Y), ("L", "", L), ("R", "Chapters", R), ("B", "Back", B)]);
+    }
+
+    fn settings(&mut self, s: &Shared) {
+        let title = self.card(&self.open).map(|c| c.title.clone()).unwrap_or_default();
+        self.heading("Options", &title);
+        let rows = self.rows();
+        self.pick = self.pick.min(rows.len() - 1);
+        let o = self.options.clone();
+        for (i, row) in rows.iter().enumerate() {
+            let y = 140.0 + i as f32 * 62.0;
+            let (name, value, arrows) = match row {
+                Row::Boost => ("Volume boost, for this book", match s.boost.load(Relaxed) { 0 => "Off".into(), b => format!("+{b} dB") }, true),
+                Row::Night => ("Sleep timer that starts itself at night", if o.night == 0 { "Off".into() } else { night(o.night) }, true),
+                Row::From => ("Night begins", hour(o.from), true),
+                Row::To => ("Night ends", hour(o.to), true),
+                Row::Next => ("Next book in the series", if o.next { "Starts by itself" } else { "Asks first" }.into(), true),
+                Row::Headset => ("Buttons on Bluetooth headphones", if self.input.headset == Some(true) { "On" } else if self.headset_set { "On after a restart" } else { "Off" }.into(), false),
+                Row::About => ("About this book", String::new(), false),
+            };
+            let on = i == self.pick;
+            let c = &mut self.canvas;
+            if on {
+                c.round(84.0, y, W - 168.0, 56.0, 8.0, DUSK);
+                c.rect(84.0, y + 10.0, 4.0, 36.0, LAMP);
+            }
+            c.text(Face::Plain, 25.0, 108.0, y + 36.0, INK, name);
+            let w = c.width(Face::Bold, 24.0, &value);
+            let right = W - 144.0;
+            c.text(Face::Bold, 24.0, right - w, y + 36.0, if on { LAMP } else { DIM }, &value);
+            self.acts.push(([84.0, y, W - 168.0, 62.0], Act::Item(i)));
+            if on && arrows {
+                let c = &mut self.canvas;
+                let m = y + 28.0;
+                c.shape(&[(right - w - 26.0, m), (right - w - 16.0, m - 8.0), (right - w - 16.0, m + 8.0)], LAMP);
+                c.shape(&[(right + 26.0, m), (right + 16.0, m - 8.0), (right + 16.0, m + 8.0)], LAMP);
+                self.acts.push(([right - w - 60.0, y, 60.0, 62.0], Act::Key(LEFT)));
+                self.acts.push(([right, y, 60.0, 62.0], Act::Key(RIGHT)));
+            }
+        }
+        let say = match rows[self.pick] {
+            Row::Boost => "Makes a quiet recording louder. Loud parts are held back, so nothing crackles.".into(),
+            Row::Night | Row::From | Row::To => match self.input.clock {
+                Some(t) => format!("Starts when you listen at night, unless a timer is already on. The Switch's clock says {}:{:02}.", t / 60, t % 60),
+                None => "The Switch doesn't know what time it is, so this can't work now.".into(),
+            },
+            Row::Next => "When a book ends. It never does so if nothing was pressed for three hours.".into(),
+            Row::Headset if self.input.headset == Some(true) || self.headset_set => "Play and pause, and 30 seconds back or on.".into(),
+            Row::Headset => "Press A to turn them on.".into(),
+            Row::About => String::new(),
+        };
+        self.canvas.text(Face::Plain, 20.0, 100.0, 612.0, DIM, &say);
+        self.hints(&[("‹", "", LEFT), ("›", "Change", RIGHT), ("B", "Back", B)]);
+    }
+
+    /// Two or more answers in a row, the picked one lit.
+    fn answers(&mut self, all: &[&str], y: f32, warn: usize) {
+        let mut x = 450.0;
+        for (i, t) in all.iter().enumerate() {
+            let c = &mut self.canvas;
+            let w = c.width(Face::Bold, 25.0, t) + 64.0;
+            let on = i == self.pick;
+            c.round(x, y, w, 58.0, 29.0, if !on { alpha(FAINT, 0.55) } else if i == warn { WARN } else { LAMP });
+            c.text(Face::Bold, 25.0, x + 32.0, y + 37.0, if on { NIGHT } else { DIM }, t);
+            self.acts.push(([x, y - 10.0, w, 78.0], Act::Item(i)));
+            x += w + 22.0;
+        }
+    }
+
+    fn done(&mut self, s: &Shared) {
+        let Some((name, next, at, counting)) = self.finished.as_ref().map(|f| (f.name.clone(), f.next.clone(), f.at, f.counting)) else { return self.go(Screen::Library) };
+        let Some(card) = self.card(&name).cloned() else { return self.go(Screen::Library) };
+        self.cover(s, &card, 100.0, 80.0, 300.0, 1.0);
+        let all = self.after();
+        self.pick = self.pick.min(all.len() - 1);
+        let (x, room) = (450.0, W - 450.0 - 100.0);
+        let c = &mut self.canvas;
+        c.text(Face::Title, 38.0, x, 110.0, INK, "Home. You finished this one.");
+        let mut y = 160.0;
+        for l in c.wrap(Face::Bold, 26.0, &card.title, room, 2) {
+            c.text(Face::Bold, 26.0, x, y, LAMP, &l);
+            y += 34.0;
+        }
+        if let Some(n) = &next {
+            let left = (PAUSE.saturating_sub(self.now - at) + 999_999) / 1_000_000;
+            let t = if counting { format!("{} starts in {left} s. Press any button to stay here.", n.series) } else { format!("Next: {}", n.series) };
+            let t = c.clip(Face::Plain, 23.0, &t, room);
+            c.text(Face::Plain, 23.0, x, y + 8.0, DIM, &t);
+        }
+        for (i, a) in all.iter().enumerate() {
+            let t = match a {
+                After::Next => format!("Play {}", next.as_ref().map_or("", |n| &n.title[..])),
+                After::Library => "Keep it, and go to the library".into(),
+                After::Delete => format!("Delete it and free {}", bytes(card.size)),
+            };
+            let c = &mut self.canvas;
+            let t = c.clip(Face::Bold, 25.0, &t, room - 64.0);
+            let (w, y, on) = (c.width(Face::Bold, 25.0, &t) + 64.0, 300.0 + i as f32 * 76.0, i == self.pick);
+            c.round(x, y, w, 58.0, 29.0, if on { LAMP } else { alpha(FAINT, 0.55) });
+            c.text(Face::Bold, 25.0, x + 32.0, y + 37.0, if on { NIGHT } else { DIM }, &t);
+            self.acts.push(([x, y - 8.0, w, 74.0], Act::Item(i)));
+        }
+        self.hints(&[("A", "Choose", A), ("B", "Library", B)]);
+    }
+
+    fn may_we(&mut self) {
+        let room = W - 450.0 - 100.0;
+        let c = &mut self.canvas;
+        // Headphones.
+        let at = |i: f32, r: f32| {
+            let a = core::f32::consts::PI * i / 32.0;
+            (250.0 - r * libm::cosf(a), 232.0 - r * libm::sinf(a))
+        };
+        for i in 0..32 {
+            // Each overlaps the next, so no seams show.
+            let (i, j) = (i as f32, i as f32 + 1.4);
+            c.shape(&[at(i, 96.0), at(i, 112.0), at(j, 112.0), at(j, 96.0)], LAMP);
+        }
+        c.round(126.0, 214.0, 46.0, 92.0, 20.0, LAMP);
+        c.round(328.0, 214.0, 46.0, 92.0, 20.0, LAMP);
+        c.text(Face::Title, 38.0, 450.0, 110.0, INK, "Use the buttons on your headphones?");
+        let say = "The Switch ignores the pause button on Bluetooth headphones unless a system setting is on. Marlow can add that setting to Atmosphère's settings file on the SD card.\n\nIt applies to the whole Switch, from the next restart. This is only asked once; you can change your mind under Options while listening.";
+        for (i, l) in c.wrap(Face::Plain, 23.0, say, room, 11).iter().enumerate() {
+            c.text(Face::Plain, 23.0, 450.0, 160.0 + i as f32 * 32.0, DIM, l);
+        }
+        self.answers(&["No thanks", "Turn them on"], 480.0, usize::MAX);
+        self.hints(&[("‹", "", LEFT), ("›", "Choose", RIGHT), ("A", if self.pick == 1 { "Turn them on" } else { "No thanks" }, A)]);
     }
 
     fn about(&mut self, s: &Shared) {
@@ -1314,7 +1866,7 @@ impl App {
         let pick = self.pick;
         let (x, room) = (450.0, W - 450.0 - 100.0);
         let c = &mut self.canvas;
-        c.text(Face::Title, 38.0, x, 110.0, INK, "Delete this book?");
+        c.text(Face::Title, 38.0, x, 110.0, INK, if self.offering { "You finished this one. Delete it?" } else { "Delete this book?" });
         let mut y = 160.0;
         for l in c.wrap(Face::Bold, 26.0, &card.title, room, 2) {
             c.text(Face::Bold, 26.0, x, y, LAMP, &l);
@@ -1329,15 +1881,7 @@ impl App {
             c.text(Face::Plain, 23.0, x, y, DIM, &l);
             y += 32.0;
         }
-        let mut bx = x;
-        for (i, t) in ["Keep it", "Delete"].into_iter().enumerate() {
-            let w = c.width(Face::Bold, 25.0, t) + 64.0;
-            let on = i == pick;
-            c.round(bx, 440.0, w, 58.0, 29.0, if !on { alpha(FAINT, 0.55) } else if i == 1 { WARN } else { LAMP });
-            c.text(Face::Bold, 25.0, bx + 32.0, 477.0, if on { NIGHT } else { DIM }, t);
-            self.acts.push(([bx, 430.0, w, 78.0], Act::Item(i)));
-            bx += w + 22.0;
-        }
+        self.answers(&["Keep it", "Delete"], 440.0, 1);
         self.hints(&[("‹", "", LEFT), ("›", "Choose", RIGHT), ("A", if pick == 1 { "Delete" } else { "Keep it" }, A), ("B", "Back", B)]);
     }
 

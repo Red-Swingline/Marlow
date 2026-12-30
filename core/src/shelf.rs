@@ -25,6 +25,8 @@ pub struct Place {
     pub rate: u32,
     /// In hundredths.
     pub speed: u32,
+    /// How much louder, in dB.
+    pub boost: u32,
     pub done: bool,
     /// Counts up each time any book is opened; 0 is never.
     pub turn: u32,
@@ -32,9 +34,9 @@ pub struct Place {
 
 /// One line per book, readable by people.
 pub fn write_places(all: &[Place]) -> Vec<u8> {
-    let mut s = String::from("marlow places 1\n");
+    let mut s = String::from("marlow places 2\n");
     for p in all {
-        s += &format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\n", p.at, p.length, p.rate, p.speed, p.done as u8, p.turn, p.name);
+        s += &format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", p.at, p.length, p.rate, p.speed, p.done as u8, p.turn, p.boost, p.name);
     }
     s += "end\n";
     s.into_bytes()
@@ -42,13 +44,17 @@ pub fn write_places(all: &[Place]) -> Vec<u8> {
 
 /// None if the file is damaged or cut short.
 pub fn read_places(b: &[u8]) -> Option<Vec<Place>> {
-    let s = core::str::from_utf8(b).ok()?.strip_prefix("marlow places 1\n")?.strip_suffix("end\n")?;
+    let s = core::str::from_utf8(b).ok()?.strip_suffix("end\n")?;
+    // Version 1 had no boost.
+    let (s, new) = s.strip_prefix("marlow places 2\n").map(|s| (s, true)).or(s.strip_prefix("marlow places 1\n").map(|s| (s, false)))?;
     s.lines()
         .map(|l| {
-            let mut f = l.splitn(7, '\t');
+            let mut f = l.splitn(7 + new as usize, '\t');
             let mut n = || f.next()?.parse::<u64>().ok();
             let (at, length, rate, speed, done, turn) = (n()?, n()?, n()?, n()?, n()?, n()?);
+            let boost = if new { n()? as u32 } else { 0 };
             Some(Place {
+                boost: boost.min(12),
                 name: f.next()?.into(),
                 at: at.min(length),
                 length,
@@ -62,21 +68,25 @@ pub fn read_places(b: &[u8]) -> Option<Vec<Place>> {
 }
 
 pub const PLACES: &str = "places.txt";
-const BACKUP: &str = "places.old";
 
 /// Reads the places, or the newest whole copy if they are damaged. Keeps a
 /// copy from each start, and never lets a damaged file be lost.
 pub fn load_places(host: &impl Host) -> Vec<Place> {
-    let main = host.load(PLACES);
-    if let Some(b) = &main {
-        if let Some(p) = read_places(b) {
-            host.save(BACKUP, b);
+    load_whole(host, PLACES, read_places)
+}
+/// The same for any such file, `name`.txt.
+pub fn load_whole<T>(host: &impl Host, file: &str, read: fn(&[u8]) -> Option<Vec<T>>) -> Vec<T> {
+    let stem = file.trim_end_matches(".txt");
+    let backup = format!("{stem}.old");
+    if let Some(b) = &host.load(file) {
+        if let Some(p) = read(b) {
+            host.save(&backup, b);
             return p;
         }
-        host.save("places.bad", b);
+        host.save(&format!("{stem}.bad"), b);
     }
     // ".new" is whole if the power went just before it took the old one's place.
-    ["places.txt.new", BACKUP].iter().find_map(|k| read_places(&host.load(k)?)).unwrap_or_default()
+    [format!("{file}.new"), backup].iter().find_map(|k| read(&host.load(k)?)).unwrap_or_default()
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

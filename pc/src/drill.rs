@@ -214,7 +214,8 @@ fn races(host: &Pc, names: &[String]) {
                 let mut want = vec![0f32; 4096];
                 own[b].seek(to);
                 own[b].render(&mut want);
-                let far = buf.iter().zip(&want).skip(3000).map(|(a, w)| (*a as i32 - (*w * 32767.0) as i32).abs()).max().unwrap();
+                // The limiter holds everything back by 128 pairs.
+                let far = buf[256..].iter().zip(&want).skip(3000).map(|(a, w)| (*a as i32 - (*w * 32767.0) as i32).abs()).max().unwrap();
                 assert!(far <= 1, "round {rounds}: wrong sound in {} at {to}: {far}", names[b]);
                 rounds += 1;
             }
@@ -227,7 +228,7 @@ fn races(host: &Pc, names: &[String]) {
 
 pub fn monkey(real: &Pc, seed: u64) {
     // It deletes books too, so it only ever sees links in a folder of its own.
-    let host = &Pc { books: real.own.join("links"), own: real.own.clone(), start: real.start, count: Default::default() };
+    let host = &Pc { books: real.own.join("links"), own: real.own.clone(), start: real.start, pace: 40, count: Default::default() };
     std::fs::create_dir_all(&host.books).unwrap();
     let from = std::fs::canonicalize(&real.books).unwrap();
     let link = || for n in std::fs::read_dir(&from).unwrap().flatten() {
@@ -267,7 +268,7 @@ pub fn monkey(real: &Pc, seed: u64) {
             (Some((x, y)), 1..=5) => Some((x + rnd(60) as f32 - 30.0, y + rnd(60) as f32 - 30.0)),
             _ => None,
         };
-        let i = Input { held, touch, battery: rnd(102) as f32 - 1.0, charging: rnd(2) == 0, ip: if rnd(9) == 0 { [0; 4] } else { [255, 255, 255, 255] } };
+        let i = Input { held, touch, battery: rnd(102) as f32 - 1.0, charging: rnd(2) == 0, ip: if rnd(9) == 0 { [0; 4] } else { [255, 255, 255, 255] }, clock: Some((frames / 40 % 1440) as u32), headset: [None, Some(false), Some(true)][rnd(3) as usize], phones: rnd(50) == 0 };
         app.frame(&s, host, &i);
         if let Some((_, w)) = app.ask.take() {
             app.typed(&s, [None, Some(String::new()), Some("日本語 “x” 🎧".into()), Some(w + &"long ".repeat(40))][rnd(4) as usize].clone());

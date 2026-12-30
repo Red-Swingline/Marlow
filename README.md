@@ -27,6 +27,11 @@ almost entirely in Rust.
   nothing, search yourself or type an Audible ID.
 - Speed from 0.5 to 3 times without changing the voice's pitch
 - A sleep timer that fades out, or stops at the end of the chapter
+- A sleep timer that starts itself at night, if you want one
+- Volume boost for quiet recordings, without crackling on the loud parts
+- Bookmarks
+- Goes on with the next book of a series, and offers to delete the one you
+  finished
 - Keeps playing with the screen off
 - Sorts your books by recent, title, author or series, and searches them
 - Deletes books you've finished with, after asking
@@ -64,9 +69,9 @@ player:
 | ZL / ZR | Slower or faster |
 | Y | Sleep timer |
 | X | Screen off; any button wakes it |
-| − | Chapters |
-| Up | About this book |
-| Down | Back to where you were, after a jump |
+| − | Chapters; L / R there for bookmarks |
+| Up | Options: volume boost, night timer, next in series, about this book |
+| Down | Bookmark this place; just after a jump, go back to where you were |
 | B | Library |
 
 Drag the car to go anywhere in the book; slide your finger up for finer steps.
@@ -94,8 +99,10 @@ If you start the homebrew menu from the Album, pressing HOME closes Marlow.
 
 Play or pause works on any screen, also with the screen off; next and previous
 go 30 seconds. The Switch ignores these buttons unless a system setting is on.
-With Atmosphere, put this in `/atmosphere/config/system_settings.ini` on the SD
-card and restart:
+With Atmosphere, Marlow offers to turn it on the first time it sees Bluetooth
+headphones. It asks only once; you can also do it later under Options, or put
+this in `/atmosphere/config/system_settings.ini` on the SD card yourself.
+Restart the Switch afterwards.
 
 ```ini
 [bluetooth_debug]

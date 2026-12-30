@@ -5,6 +5,8 @@
 use crate::{
     feed::{Ask, Line, Tap},
     folder,
+    limit::Limiter,
+    options,
     m4b::Chapter,
     player::RATE,
     meta::{self, Found},
@@ -42,6 +44,8 @@ pub struct Shared {
     // To the sound thread
     pub play: AtomicBool,
     pub speed: AtomicU32,
+    /// How much louder, in dB.
+    pub boost: AtomicU32,
     /// Time left in output samples, or NO_TIMER or CHAPTER_END.
     pub sleep: AtomicI64,
     /// Between the feeder and the sound thread; also which book is open.
@@ -70,6 +74,8 @@ pub struct Shared {
     pub want: Mutex<Vec<String>>,
     pub covers: Mutex<Vec<(String, Vec<u8>)>>,
     pub places: Mutex<Option<Vec<u8>>>,
+    /// The bookmarks, to be saved.
+    pub marks: Mutex<Option<Vec<u8>>>,
     /// A book to delete, and whether that worked.
     pub(crate) erase: Mutex<Option<String>>,
     pub erased: Mutex<Option<bool>>,
@@ -159,6 +165,7 @@ pub struct Deck {
     tap: Tap,
     stretch: Stretch,
     mix: Vec<f32>,
+    limit: Limiter,
     /// Eases in and out so pausing doesn't click.
     level: f32,
     /// Pairs to wait for before going on.
@@ -173,6 +180,7 @@ impl Deck {
     }
     fn fresh(&mut self) {
         self.stretch.reset();
+        self.limit.reset();
         (self.level, self.hold) = (0.0, 0);
     }
 
@@ -217,6 +225,7 @@ impl Deck {
         self.mix.resize(out.len(), 0.0);
         let tap = &mut self.tap;
         self.stretch.fill(speed, &mut self.mix, |b| tap.read(s, b));
+        self.limit.run(libm::powf(10.0, s.boost.load(Relaxed) as f32 / 20.0), &mut self.mix);
         let at = self.heard();
         let frames = (out.len() / 2) as i64;
 
@@ -268,11 +277,15 @@ impl Deck {
 }
 
 fn save_places<H: Host>(s: &Shared, host: &H) -> bool {
-    let b = s.places.lock().take();
-    b.is_some_and(|b| {
+    let (places, marks) = (s.places.lock().take(), s.marks.lock().take());
+    let any = places.is_some() || marks.is_some();
+    if let Some(b) = places {
         host.save(shelf::PLACES, &b);
-        true
-    })
+    }
+    if let Some(b) = marks {
+        host.save(options::MARKS, &b);
+    }
+    any
 }
 
 /// The librarian: finds books, makes their cards, saves places. Returns

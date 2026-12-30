@@ -14,6 +14,8 @@ pub mod player;
 pub mod shelf;
 pub mod folder;
 pub mod headset;
+pub mod limit;
+pub mod options;
 pub mod stretch;
 #[cfg(test)]
 mod tests;
@@ -60,6 +62,14 @@ pub trait Host: Sync {
     /// Gets a web page over HTTPS; None if offline, refused or over `max` bytes.
     /// Err says why, in a few words.
     fn fetch(&self, url: &str, max: usize) -> Result<Vec<u8>, String>;
+    /// Atmosphere's settings file: empty if there is none yet, None if there is
+    /// no Atmosphere or it can't be read.
+    fn settings(&self) -> Option<Vec<u8>> {
+        None
+    }
+    fn save_settings(&self, _text: &[u8]) -> bool {
+        false
+    }
     /// Waits a little.
     fn rest(&self);
 }

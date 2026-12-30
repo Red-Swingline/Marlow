@@ -32,6 +32,8 @@ extern "C" {
     // From main.c
     fn hw_open(path: *const c_char, how: c_int) -> c_int;
     fn hw_size(path: *const c_char) -> i64;
+    /// Whether there is such a folder, after making it if asked to.
+    fn hw_folder(path: *const c_char, make: c_int) -> c_int;
     fn hw_free() -> u64;
     fn hw_list(path: *const c_char, each: extern "C" fn(*mut c_void, *const c_char, bool), to: *mut c_void);
     fn rmdir(path: *const c_char) -> c_int;
@@ -62,6 +64,7 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 }
 
 const BOOKS: &str = "sdmc:/audiobooks/";
+const SETTINGS: &CStr = c"sdmc:/atmosphere/config/system_settings.ini";
 const OWN: &str = "sdmc:/switch/marlow/";
 const READ: c_int = 0;
 const ADD: c_int = 1;
@@ -199,6 +202,29 @@ impl Host for Switch {
     fn rest(&self) {
         unsafe { hw_rest(50) }
     }
+    fn settings(&self) -> Option<Vec<u8>> {
+        // Not there, or not to be read, are different things.
+        unsafe {
+            if hw_folder(c"sdmc:/atmosphere".as_ptr(), 0) == 0 {
+                return None;
+            }
+            if hw_size(SETTINGS.as_ptr()) < 0 {
+                return Some(vec![]);
+            }
+        }
+        let mut f = File::open(SETTINGS, READ)?;
+        let mut b = vec![0; f.len().min(1 << 20) as usize];
+        f.read_at(0, &mut b).then_some(b)
+    }
+    fn save_settings(&self, b: &[u8]) -> bool {
+        let side = c"sdmc:/atmosphere/config/system_settings.ini.new";
+        unsafe { hw_folder(c"sdmc:/atmosphere/config".as_ptr(), 1) };
+        let ok = File::open(side, NEW).is_some_and(|f| f.put(b));
+        ok && unsafe {
+            remove(SETTINGS.as_ptr());
+            rename(side.as_ptr(), SETTINGS.as_ptr()) == 0
+        }
+    }
 }
 
 struct Card;
@@ -286,6 +312,11 @@ pub struct InputView {
     battery: f32,
     charging: u32,
     ip: [u8; 4],
+    /// Minutes after midnight, or below 0.
+    clock: i32,
+    /// Headphone buttons: 0 off, 1 on, below 0 if the system can't say.
+    headset: i32,
+    phones: u32,
 }
 #[repr(C)]
 pub struct PatchView {
@@ -352,6 +383,9 @@ pub unsafe extern "C" fn marlow_frame(m: *mut Marlow, i: &InputView, out: &mut V
         battery: i.battery,
         charging: i.charging != 0,
         ip: i.ip,
+        clock: u32::try_from(i.clock).ok(),
+        headset: (i.headset >= 0).then_some(i.headset > 0),
+        phones: i.phones != 0,
     };
     app.frame(shared, &Switch, &input);
     let ask = app.ask.take().map(|(t, w)| {
