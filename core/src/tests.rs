@@ -141,10 +141,88 @@ fn places_survive_the_trip_and_damage_is_noticed() {
 fn cards_survive_the_trip() {
     use crate::shelf::*;
     let c = Card { name: "a.m4b".into(), title: "Título".into(), author: "É".into(), length: 7, rate: 44100, problem: None, cover: true, about: "Long".into(), looked: Looked::Found, ..Card::default() };
-    let px = vec![9u8; COVER * COVER * 3];
-    let b = pack(&c, &px);
-    assert_eq!(unpack("a.m4b", &b).unwrap(), (c, px));
-    for cut in [0, 3, 10, 18, 20, 25, 1000, b.len() - 1] { assert!(unpack("a", &b[..cut]).is_none(), "{cut}") }
+    let c = Card { tint: [1, 2, 3], ..c };
+    let b = pack(&c);
+    assert_eq!(unpack("a.m4b", &b).unwrap(), (c.clone(), vec![]));
+    for cut in 0..b.len() { assert!(unpack("a", &b[..cut]).is_none(), "{cut}") }
+    // All of them in one file; any damage at all is noticed.
+    let all = vec![Card { size: 5 << 32, ..c.clone() }, Card { name: "Où.mp3".into(), problem: Some("Copy-protected"), ..Card::default() }];
+    let b = pack_list(all.iter());
+    assert_eq!(unpack_list(&b).unwrap(), all);
+    assert_eq!(unpack_list(&pack_list([].iter())).unwrap(), vec![]);
+    for i in 0..b.len() {
+        assert!(unpack_list(&b[..i]).is_none(), "{i}");
+        let mut bad = b.clone();
+        bad[i] ^= 4;
+        assert!(unpack_list(&bad).is_none(), "{i}");
+    }
+}
+
+/// A card as older versions wrote it, with the cover inside.
+fn old_card(title: &str, px: &[u8]) -> Vec<u8> {
+    let mut b = b"MRL3".to_vec();
+    b.extend([0; 13]);
+    b.push(1); // looked up and found
+    for w in [title, "", "", "", "", "", ""] {
+        b.extend((w.len() as u16).to_le_bytes());
+        b.extend(w.as_bytes());
+    }
+    b.extend(px);
+    b
+}
+
+#[test]
+fn the_library_opens_from_its_list_and_is_put_right() {
+    use crate::{engine::*, shelf::*, ui::*, Host};
+    use core::sync::atomic::Ordering::Relaxed;
+    let d = Disk(Default::default(), Default::default(), 4);
+    let px = [200u8, 100, 50].repeat(COVER * COVER);
+    d.save(&key("1.m4b", 0), &old_card("Old", &px));
+    let start = |d: &Disk| {
+        let s = Shared::new();
+        s.online.store(false, Relaxed);
+        while librarian(&s, d) {}
+        s
+    };
+    let titles = |s: &Shared| { let mut v: Vec<_> = s.cards.lock().iter().map(|c| c.title.clone()).collect(); v.sort(); v };
+    let s = start(&d);
+    assert_eq!(titles(&s), ["0", "2", "3", "Old"]);
+    // The old card was split, and keeps what was looked up.
+    let c = unpack("1.m4b", &d.load(&key("1.m4b", 0)).unwrap()).unwrap();
+    assert!(c.1.is_empty() && c.0.cover && c.0.tint == [200, 100, 50] && c.0.looked == Looked::Found);
+    assert!(d.load(&cover_key("1.m4b", 0)).unwrap() == px);
+    save_list(&s, &d);
+    // From here the list alone is enough.
+    for i in 0..4 { d.delete_own(&key(&format!("{i}.m4b"), 0)) }
+    d.1.lock().unwrap().clear();
+    let s = start(&d);
+    assert_eq!(titles(&s), ["0", "2", "3", "Old"]);
+    save_list(&s, &d);
+    assert!(d.1.lock().unwrap().is_empty(), "nothing had changed, but it wrote");
+    // A book that went, one that came, and one that is another file now.
+    let mut list = unpack_list(&d.load(LIST).unwrap()).unwrap();
+    list.retain(|c| c.name != "0.m4b");
+    list.iter_mut().find(|c| c.name == "2.m4b").unwrap().size = 77;
+    list.push(Card { name: "gone.m4b".into(), title: "Gone".into(), ..Card::default() });
+    d.save(LIST, &pack_list(list.iter()));
+    let s = start(&d);
+    assert_eq!(titles(&s), ["0", "2", "3", "Old"]);
+    assert!(s.cards.lock().iter().all(|c| c.size == 0));
+    assert!(d.load(LIST).is_none(), "a list known to be wrong was left");
+    save_list(&s, &d);
+    assert_eq!(unpack_list(&d.load(LIST).unwrap()).unwrap().len(), 4);
+    // Damaged: every book is still found.
+    d.save(&key("1.m4b", 0), &old_card("Old", &px));
+    d.save(LIST, b"marlow library 1\nxxxxxxxxxxxxxxxx");
+    assert_eq!(titles(&start(&d)).len(), 4);
+    // Covers come when they are seen.
+    let s = start(&d);
+    let mut app = App::new(&d, &s);
+    app.frame(&s, &d, &Input::default());
+    assert_eq!(*s.want.lock(), ["1.m4b"]);
+    while librarian(&s, &d) {}
+    app.frame(&s, &d, &Input::default());
+    assert!(app.canvas.patches.iter().any(|p| p.texture >= 2 && p.rgba[..4] == [200, 100, 50, 255]));
 }
 
 #[test]
@@ -379,7 +457,7 @@ fn mp3_tags_give_the_book_its_name_and_chapters() {
     // The ID is asked for first, and survives being saved.
     let card = shelf::Card { title: book.title, asin: book.asin, ..Default::default() };
     assert!(meta::searches(&card)[0].contains("/products/B0CW23CC7L?"));
-    assert_eq!(shelf::unpack("", &shelf::pack(&card, &[])).unwrap().0, card);
+    assert_eq!(shelf::unpack("", &shelf::pack(&card)).unwrap().0, card);
 }
 
 #[test]

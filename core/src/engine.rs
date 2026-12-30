@@ -41,10 +41,6 @@ pub struct Shared {
     // To the sound thread
     pub play: AtomicBool,
     pub speed: AtomicU32,
-    /// Seconds to move, added up until it is done.
-    nudge: AtomicI64,
-    /// Where to go, plus one; 0 is nowhere.
-    go: AtomicU64,
     /// Time left in output samples, or NO_TIMER or CHAPTER_END.
     pub sleep: AtomicI64,
     /// Between the feeder and the sound thread; also which book is open.
@@ -61,6 +57,12 @@ pub struct Shared {
     pub least: AtomicU32,
     // The library
     pub cards: Mutex<Vec<Arc<Card>>>,
+    /// Whether the list on the card lacks something. It is deleted before a
+    /// change and written again when things are quiet, so it is never wrong.
+    /// Held while the list is written or deleted.
+    stale: Mutex<bool>,
+    /// When the last change was.
+    changed: AtomicU64,
     pub scanned: AtomicBool,
     pub look_again: AtomicBool,
     /// Covers the screen would like, and the ones that have come.
@@ -125,8 +127,6 @@ impl Shared {
     pub fn open(&self, name: &str, at: u64) {
         let mut q = self.line.lock();
         q.ask(Ask::Open(name.into(), at));
-        self.go.store(0, Relaxed);
-        self.nudge.store(0, Relaxed);
         self.ended.store(false, Relaxed);
         self.at.store(at, Relaxed);
     }
@@ -141,11 +141,11 @@ impl Shared {
         *self.erase.lock() = Some(name.into());
     }
     pub fn go(&self, at: u64) {
-        self.nudge.store(0, Relaxed);
-        self.go.store(at + 1, Relaxed);
+        let mut q = self.line.lock();
+        (q.go, q.nudge) = (Some(at), 0);
     }
     pub fn nudge(&self, seconds: i64) {
-        self.nudge.fetch_add(seconds, Relaxed);
+        self.line.lock().nudge += seconds;
     }
     pub fn now(&self) -> Option<Arc<Now>> {
         self.line.lock().now.clone()
@@ -177,16 +177,15 @@ impl Deck {
 
     /// Fills `out` with stereo pairs at 48 kHz. Never waits for the card.
     pub fn fill(&mut self, s: &Shared, out: &mut [i16]) {
-        if self.tap.look(s) {
+        let (moved, go, nudge) = self.tap.look(s);
+        if moved {
             self.fresh();
         }
         let Some(now) = self.tap.now.clone() else { return out.fill(0) };
         let rate = now.rate as u64;
 
-        let go = s.go.swap(0, Relaxed);
-        let nudge = s.nudge.swap(0, Relaxed);
-        if go != 0 || nudge != 0 {
-            let from = if go != 0 { go - 1 } else { self.heard() };
+        if go.is_some() || nudge != 0 {
+            let from = go.unwrap_or_else(|| self.heard());
             let to = (from as i64).saturating_add(nudge.saturating_mul(rate as i64)).clamp(0, now.length as i64 - 1);
             self.tap.jump(s, to as u64);
             self.fresh();
@@ -284,35 +283,81 @@ pub fn librarian<H: Host>(s: &Shared, host: &H) -> bool {
     if s.look_again.swap(false, Relaxed) {
         let mut names = host.list();
         names.retain(|n| safe_name(n).is_some());
-        s.cards.lock().retain(|c| names.contains(&c.name));
-        let known: Vec<String> = s.cards.lock().iter().map(|c| c.name.clone()).collect();
-        for n in names.into_iter().filter(|n| !known.contains(n)) {
+        names.sort_unstable();
+        let here = |n: &String| names.binary_search(n).is_ok();
+        let first = !s.scanned.load(Relaxed) && s.cards.lock().is_empty();
+        if first {
+            // Show what was here last time at once, then check it.
+            match host.load(shelf::LIST).and_then(|b| shelf::unpack_list(&b)) {
+                Some(list) => *s.cards.lock() = list.into_iter().filter(|c| here(&c.name)).map(Arc::new).collect(),
+                None => stale(s, host),
+            }
+        }
+        s.cards.lock().retain(|c| here(&c.name));
+        let mut known: Vec<(String, u64)> = s.cards.lock().iter().map(|c| (c.name.clone(), c.size)).collect();
+        known.sort_unstable();
+        for n in &names {
             if s.quit.load(Relaxed) {
                 return false;
             }
             while errand(s, host) {} // a big library takes a while
-            let Some(mut f) = host.open(&n) else { continue };
+            let had = known.binary_search_by(|k| k.0.cmp(n)).ok().map(|i| known[i].1);
+            if had.is_some() && !first {
+                continue;
+            }
+            let Some(mut f) = host.open(n) else { continue };
             let size = f.len();
-            let key = shelf::key(&n, size);
-            let mut card = match host.load(&key).and_then(|b| shelf::unpack(&n, &b)) {
-                Some((c, _)) => c,
+            if had == Some(size) {
+                continue;
+            }
+            // New, or another file under the same name.
+            stale(s, host);
+            s.cards.lock().retain(|c| c.name != *n);
+            let card = match shelf::load_card(host, n, size) {
+                Some(c) => c,
                 None => {
-                    let made = shelf::make_card(host, &n, &mut f, &mut || {
+                    let made = shelf::make_card(host, n, &mut f, &mut || {
                         while errand(s, host) {}
                         !s.quit.load(Relaxed)
                     });
-                    let Some((c, px)) = made else { continue };
-                    host.save(&key, &shelf::pack(&c, &px));
+                    let Some((mut c, px)) = made else { continue };
+                    c.size = size;
+                    shelf::save_card(host, &c, &px);
                     c
                 }
             };
-            card.size = size;
             s.cards.lock().push(Arc::new(card));
         }
         s.scanned.store(true, Relaxed);
         return true;
     }
+    if host.micros() > s.changed.load(Relaxed) + 3_000_000 {
+        save_list(s, host);
+    }
     false
+}
+
+/// Call before and after changing a card.
+fn stale<H: Host>(s: &Shared, host: &H) {
+    let mut stale = s.stale.lock();
+    if !*stale {
+        host.delete_own(shelf::LIST);
+        // In case the power went during a save.
+        host.delete_own(&format!("{}.new", shelf::LIST));
+        *stale = true;
+    }
+    s.changed.store(host.micros(), Relaxed);
+}
+
+/// Writes the list if it needs it. Also call it as the app closes, when the
+/// other threads have stopped.
+pub fn save_list<H: Host>(s: &Shared, host: &H) {
+    let mut stale = s.stale.lock();
+    if *stale && s.scanned.load(Relaxed) {
+        let all = s.cards.lock().clone();
+        *stale = !host.save(shelf::LIST, &shelf::pack_list(all.iter().map(|c| &**c)));
+        s.changed.store(host.micros(), Relaxed);
+    }
 }
 
 /// Deletes a book and what Marlow kept about it, except its place.
@@ -334,6 +379,8 @@ fn erase<H: Host>(s: &Shared, host: &H, name: &str) -> bool {
     });
     if gone {
         s.cards.lock().retain(|c| c.name != name);
+        stale(s, host);
+        host.delete_own(&shelf::cover_key(name, size));
         host.delete_own(&shelf::key(name, size));
         host.delete_own(&shelf::index_key(name, size));
     }
@@ -353,10 +400,8 @@ fn errand<H: Host>(s: &Shared, host: &H) -> bool {
     }
     let want = s.want.lock().pop();
     if let Some(name) = want {
-        let px = host.open(&name).and_then(|mut f| {
-            let b = host.load(&shelf::key(&name, f.len()))?;
-            shelf::unpack(&name, &b).map(|c| c.1)
-        });
+        let size = s.cards.lock().iter().find(|c| c.name == name).map(|c| c.size);
+        let px = size.and_then(|n| shelf::load_cover(host, &name, n));
         // Sent even when empty, so the screen stops asking.
         s.covers.lock().push((name, px.map(|p| shelf::rgba(&p)).unwrap_or_default()));
         return true;
@@ -426,19 +471,23 @@ fn put_details<H: Host>(s: &Shared, host: &H, card: &Card, found: Option<Found>)
     let mut new = card.clone();
     new.looked = Looked::Nothing;
     let art = found.and_then(|f| f.fill(&mut new));
-    if let Some(size) = host.open(&card.name).map(|mut f| f.len()) {
-        let key = shelf::key(&card.name, size);
-        let mut px = host.load(&key).and_then(|b| shelf::unpack(&card.name, &b)).map(|c| c.1).unwrap_or_default();
-        if !new.cover {
-            if let Some(p) = art.and_then(|u| host.fetch(&u, 4 << 20).ok()).and_then(|b| shelf::picture(&b)) {
-                (px, new.cover) = (p, true);
-            }
+    let mut px = Vec::new();
+    if !new.cover {
+        if let Some(p) = art.and_then(|u| host.fetch(&u, 4 << 20).ok()).and_then(|b| shelf::picture(&b)) {
+            (new.cover, new.tint) = (true, shelf::tint(&p));
+            px = p;
         }
-        host.save(&key, &shelf::pack(&new, &px));
     }
+    // The book may have been deleted meanwhile.
+    if !s.cards.lock().iter().any(|c| c.name == card.name) {
+        return;
+    }
+    stale(s, host);
+    shelf::save_card(host, &new, &px);
     if let Some(c) = s.cards.lock().iter_mut().find(|c| c.name == card.name) {
         *c = Arc::new(new);
     }
+    stale(s, host);
 }
 
 /// Where uploads come from. `next` waits a moment for a browser that has

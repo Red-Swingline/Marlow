@@ -38,6 +38,7 @@ fn jump(path: &str) {
     while z > 0 { (g, z) = (z, g % z) }
     let (inn, out) = (a.book.rate as u64 / g, 48_000 / g);
     let (mut worst, mut slow) = (0, 0f64);
+    let (mut again, mut same) = (vec![0f32; 9600], 0);
     let mut r = 12345u64;
     for i in 0..300 {
         r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -54,12 +55,16 @@ fn jump(path: &str) {
         b.render(&mut skip);
         a.render(&mut x);
         b.render(&mut y);
+        // The same jump gives the same sound, whatever played before it.
+        b.seek(at);
+        b.render(&mut again);
+        same = same.max(x.iter().zip(&again).map(|(p, q)| ((*p - *q).abs() * 32768.0) as i32).max().unwrap());
         worst = worst.max(x.iter().zip(&y).map(|(p, q)| ((*p - *q).abs() * 32768.0) as i32).max().unwrap());
     }
     a.seek(len - 1000);
     a.render(&mut vec![0f32; 96000]);
     assert!(a.ended && a.faults == 0 && b.faults == 0);
-    println!("  300 jumps: sound differs by at most {worst} of 32768, slowest {:.1} ms", slow * 1e3);
+    println!("  300 jumps: sound differs by at most {worst} of 32768, {same} when done twice, slowest {:.1} ms", slow * 1e3);
 }
 
 struct Bytes(Vec<u8>);

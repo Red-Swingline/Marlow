@@ -1,5 +1,7 @@
-//! What Marlow remembers: your place in every book, and a small copy of each
-//! cover so the library opens at once.
+//! What Marlow remembers: your place in every book, a card with each book's
+//! details, and a small copy of its cover. All the cards are also kept together
+//! in one list, so a big library opens with one read; covers are only read
+//! when they are about to be seen.
 use crate::{
     m4b::{Book, Error},
     meta, mpeg,
@@ -93,7 +95,9 @@ pub struct Card {
     pub looked: Looked,
     /// The Audible ID, if the file says.
     pub asin: String,
-    /// Of the file, in bytes. Not kept: it is looked up at each start.
+    /// The cover's average colour, shown until the cover is there.
+    pub tint: [u8; 3],
+    /// Of the file, in bytes. Only kept in the list.
     pub size: u64,
 }
 impl Card {
@@ -127,6 +131,11 @@ pub fn key(name: &str, size: u64) -> String {
 /// The name of the index of an MP3 that needs one.
 pub fn index_key(name: &str, size: u64) -> String {
     key(name, size).replace(".card", ".index")
+}
+
+/// The name of the small copy of a book's cover.
+pub fn cover_key(name: &str, size: u64) -> String {
+    key(name, size).replace(".card", ".cover")
 }
 
 /// Opens a book, with its index if it needs one.
@@ -177,7 +186,7 @@ fn card(name: &str, book: Result<Book, Error>) -> (Card, Vec<u8>) {
             c.length = b.length();
             c.rate = b.rate;
             if let Some(px) = b.cover().and_then(picture) {
-                c.cover = true;
+                (c.cover, c.tint) = (true, tint(&px));
                 return (c, px);
             }
         }
@@ -187,8 +196,8 @@ fn card(name: &str, book: Result<Book, Error>) -> (Card, Vec<u8>) {
     (c, Vec::new())
 }
 
-pub fn pack(c: &Card, cover: &[u8]) -> Vec<u8> {
-    let mut b = b"MRL3".to_vec();
+pub fn pack(c: &Card) -> Vec<u8> {
+    let mut b = b"MRL4".to_vec();
     b.extend(c.length.to_le_bytes());
     b.extend(c.rate.to_le_bytes());
     b.push(match c.problem {
@@ -202,14 +211,96 @@ pub fn pack(c: &Card, cover: &[u8]) -> Vec<u8> {
         b.extend((s.len() as u16).to_le_bytes());
         b.extend(s);
     }
-    b.extend(cover);
+    b.push(c.cover as u8);
+    b.extend(c.tint);
     b
 }
 
+/// The average colour of a cover.
+pub fn tint(rgb: &[u8]) -> [u8; 3] {
+    let n = (rgb.len() / 3).max(1) as u64;
+    [0, 1, 2].map(|c| (rgb.iter().skip(c).step_by(3).map(|x| *x as u64).sum::<u64>() / n) as u8)
+}
+
+pub const LIST: &str = "library.list";
+const LIST_HEAD: &[u8] = b"marlow library 1\n";
+
+fn sum(b: &[u8]) -> [u8; 8] {
+    b.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3)).to_le_bytes()
+}
+
+/// All the cards in one file, with a sum at the end to tell if it is whole.
+pub fn pack_list<'a>(all: impl Iterator<Item = &'a Card>) -> Vec<u8> {
+    let mut b = LIST_HEAD.to_vec();
+    for c in all {
+        let card = pack(c);
+        b.extend((c.name.len() as u32).to_le_bytes());
+        b.extend((card.len() as u32).to_le_bytes());
+        b.extend(c.size.to_le_bytes());
+        b.extend(c.name.as_bytes());
+        b.extend(card);
+    }
+    b.extend(sum(&b));
+    b
+}
+
+/// None if any of it is damaged; every card is then read on its own.
+pub fn unpack_list(b: &[u8]) -> Option<Vec<Card>> {
+    let (body, end) = b.split_at(b.len().checked_sub(8)?);
+    if end != sum(body) {
+        return None;
+    }
+    let (mut rest, mut all) = (body.strip_prefix(LIST_HEAD)?, Vec::new());
+    while !rest.is_empty() {
+        let n = |i: usize| Some(u32::from_le_bytes(rest.get(i..i + 4)?.try_into().ok()?) as usize);
+        let (name, card) = (n(0)?, n(4)?);
+        let size = u64::from_le_bytes(rest.get(8..16)?.try_into().ok()?);
+        let text = core::str::from_utf8(rest.get(16..16 + name)?).ok()?;
+        let (c, _) = unpack(text, rest.get(16 + name..16 + name + card)?)?;
+        all.push(Card { size, ..c });
+        rest = &rest[16 + name + card..];
+    }
+    Some(all)
+}
+
+/// Reads the card of a book, if there is one. Cards from before covers had
+/// files of their own are split up here, once.
+pub fn load_card(host: &impl Host, name: &str, size: u64) -> Option<Card> {
+    let (mut c, px) = unpack(name, &host.load(&key(name, size))?)?;
+    c.size = size;
+    if !px.is_empty() {
+        c.tint = tint(&px);
+        save_card(host, &c, &px);
+    }
+    Some(c)
+}
+
+/// Saves a card, and its cover unless that is empty.
+pub fn save_card(host: &impl Host, c: &Card, cover: &[u8]) {
+    // The cover first: a card never speaks of one that isn't there.
+    if !cover.is_empty() {
+        host.save(&cover_key(&c.name, c.size), cover);
+    }
+    host.save(&key(&c.name, c.size), &pack(c));
+}
+
+/// The small copy of a book's cover as RGB, made again if it has gone.
+pub fn load_cover(host: &impl Host, name: &str, size: u64) -> Option<Vec<u8>> {
+    let key = cover_key(name, size);
+    if let Some(b) = host.load(&key).filter(|b| b.len() == COVER * COVER * 3) {
+        return Some(b);
+    }
+    let px = picture(open(host, name, &mut host.open(name)?).ok()?.cover()?)?;
+    host.save(&key, &px);
+    Some(px)
+}
+
+/// The card, and the cover for the older kinds that had it inside.
 pub fn unpack(name: &str, b: &[u8]) -> Option<(Card, Vec<u8>)> {
     // Version 2 had no Audible ID.
     let old = b.starts_with(b"MRL2");
-    let b = b.strip_prefix(b"MRL2").or(b.strip_prefix(b"MRL3"))?;
+    let new = b.starts_with(b"MRL4");
+    let b = [b"MRL2", b"MRL3", b"MRL4"].iter().find_map(|v| b.strip_prefix(*v))?;
     let (head, mut rest) = (b.get(..14)?, b.get(14..)?);
     let mut words = || {
         let n = u16::from_le_bytes(rest.get(..2)?.try_into().ok()?) as usize;
@@ -219,8 +310,15 @@ pub fn unpack(name: &str, b: &[u8]) -> Option<(Card, Vec<u8>)> {
     };
     let (title, author, narrator, series, year, about) = (words()?, words()?, words()?, words()?, words()?, words()?);
     let asin = if old { String::new() } else { words()? };
-    let cover = rest.len() == COVER * COVER * 3;
-    if !cover && !rest.is_empty() {
+    let (cover, tint) = match *rest {
+        [has, r, g, b] if new => {
+            rest = &[];
+            (has != 0, [r, g, b])
+        }
+        _ if new => return None,
+        _ => (rest.len() == COVER * COVER * 3, [0; 3]),
+    };
+    if !rest.is_empty() && !cover {
         return None;
     }
     let card = Card {
@@ -241,6 +339,7 @@ pub fn unpack(name: &str, b: &[u8]) -> Option<(Card, Vec<u8>)> {
             _ => Looked::NotYet,
         },
         asin,
+        tint,
         size: 0,
     };
     Some((card, rest.to_vec()))

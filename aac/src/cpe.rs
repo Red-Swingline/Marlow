@@ -23,6 +23,9 @@ use crate::common::*;
 use crate::dsp;
 use crate::ics;
 
+/// The same as ffmpeg's, so the two can be compared.
+const SEED: u32 = 0x1f2e3d4c;
+
 #[derive(Clone)]
 pub struct ChannelPair {
     pub is_pair: bool,
@@ -43,13 +46,14 @@ impl ChannelPair {
             ms_used: [[false; MAX_SFBS]; MAX_WINDOWS],
             ics0: ics::Ics::new(sbinfo),
             ics1: ics::Ics::new(sbinfo),
-            lcg: Lcg::new(0x1f2e3d4c), // Use the same seed as ffmpeg for symphonia-check.
+            lcg: Lcg::new(SEED),
         }
     }
 
     pub fn reset(&mut self) {
         self.ics0.reset();
         self.ics1.reset();
+        self.lcg = Lcg::new(SEED); // so the same jump always sounds the same
     }
 
     pub fn decode_ga_sce<B: ReadBitsLtr>(

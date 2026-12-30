@@ -107,7 +107,7 @@ fn races(host: &Pc, names: &[String]) {
     let mut r = 0x9e3779b97f4a7c15u64;
     let mut rnd = |n: u64| { r ^= r << 13; r ^= r >> 7; r ^= r << 17; (r >> 20) % n };
     let start = std::time::Instant::now();
-    let mut rounds = 0;
+    let (mut rounds, mut opens) = (0, 0);
     std::thread::scope(|t| {
         t.spawn(|| {
             let mut f = Feed::<Pc>::default();
@@ -123,8 +123,20 @@ fn races(host: &Pc, names: &[String]) {
             }
         });
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // First, a jump in the same breath as opening is never lost.
+            while start.elapsed().as_secs() < 4 {
+                let i = rnd(own.len() as u64) as usize;
+                let to = rnd(own[i].book.length() - 200_000);
+                s.open(&names[i], 5);
+                s.go(to);
+                while s.now().is_none() { std::thread::yield_now() }
+                let mut d = deck.lock().unwrap();
+                d.fill(&s, &mut [0; 512]);
+                assert_eq!(s.at.load(Relaxed), to, "after {opens} opens, a jump was lost");
+                opens += 1;
+            }
             let mut b = 0;
-            while start.elapsed().as_secs() < 12 {
+            while start.elapsed().as_secs() < 14 {
                 let mut to = 0;
                 for i in 0..1 + rnd(5) {
                     s.play.store(rnd(2) == 0, Relaxed);
@@ -158,6 +170,8 @@ fn races(host: &Pc, names: &[String]) {
                 }
                 s.play.store(false, Relaxed);
                 assert_eq!(s.now().unwrap().name, names[b]);
+                let at = s.at.load(Relaxed);
+                assert!(at - to < 5000, "round {rounds}: a jump to {to} was lost, it plays at {at}");
                 let mut want = vec![0f32; 4096];
                 own[b].seek(to);
                 own[b].render(&mut want);
@@ -169,12 +183,12 @@ fn races(host: &Pc, names: &[String]) {
         s.quit.store(true, Relaxed);
         if let Err(e) = done { std::panic::resume_unwind(e) }
     });
-    println!("  ok races, {rounds} rounds");
+    println!("  ok races, {opens} opens, {rounds} rounds");
 }
 
 pub fn monkey(real: &Pc, seed: u64) {
     // It deletes books too, so it only ever sees links in a folder of its own.
-    let host = &Pc { books: real.own.join("links"), own: real.own.clone(), start: real.start };
+    let host = &Pc { books: real.own.join("links"), own: real.own.clone(), start: real.start, count: Default::default() };
     std::fs::create_dir_all(&host.books).unwrap();
     let from = std::fs::canonicalize(&real.books).unwrap();
     let link = || for n in std::fs::read_dir(&from).unwrap().flatten() {
@@ -227,7 +241,7 @@ pub fn monkey(real: &Pc, seed: u64) {
         if rnd(500) == 0 { s.look_again.store(true, Relaxed) }
         let c = &app.canvas;
         assert!(c.indices.iter().all(|i| (*i as usize) < c.vertices.len()));
-        assert!(c.batches.iter().all(|b| b.texture < 26 && (b.first + b.count) as usize <= c.indices.len()));
+        assert!(c.batches.iter().all(|b| b.texture < 2 + SLOTS as u32 && (b.first + b.count) as usize <= c.indices.len()));
         assert!(c.vertices.iter().all(|v| v.x.is_finite() && v.y.is_finite() && v.x.abs() < 1e5 && v.y.abs() < 1e5));
         *seen.entry(format!("{:?}", app.screen)).or_insert(0) += 1;
         frames += 1;
@@ -238,4 +252,44 @@ pub fn monkey(real: &Pc, seed: u64) {
     let b = host.load("places.txt").unwrap();
     assert!(marlow_core::shelf::read_places(&b).is_some());
     println!("  seed {seed}: {frames} frames, {deleted} links deleted, no trouble; {seen:?}");
+}
+
+/// `marlow shelf FOLDER`: how long a library takes to appear, what it reads,
+/// and how it scrolls. A real card is far slower than this disk, so the
+/// amounts read say more than the times.
+pub fn shelf(host: &Pc) {
+    use std::time::Instant;
+    let count = |i: usize| host.count[i].load(Relaxed);
+    let all = host.list().len();
+    let (s, start) = (Shared::new(), Instant::now());
+    s.online.store(false, Relaxed);
+    let mut app = App::new(host, &s);
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+    std::thread::scope(|t| {
+        t.spawn(|| while !s.quit.load(Relaxed) {
+            if !librarian(&s, host) { std::thread::sleep(std::time::Duration::from_millis(5)) }
+        });
+        while s.cards.lock().len() < all { std::thread::sleep(std::time::Duration::from_micros(200)) }
+        println!("  {all} books listed after {:.0} ms: {} books opened, {} files read, {:.1} MB", ms(start), count(0), count(1), count(2) as f64 / 1e6);
+        while !s.scanned.load(Relaxed) { std::thread::sleep(std::time::Duration::from_micros(200)) }
+        println!("  checked after {:.0} ms: {} books opened, {} files read, {:.1} MB", ms(start), count(0), count(1), count(2) as f64 / 1e6);
+        let (mut worst, mut sum, mut n) = (0f64, 0f64, 0);
+        let (mut away, mut here, mut whole) = (0, 0, None);
+        for i in 0..900 {
+            let began = Instant::now();
+            // Down held for 7 seconds, then up, as at 60 frames a second.
+            let held = if i < 20 { 0 } else if i < 460 { DOWN } else { UP };
+            app.frame(&s, host, &Input { held, ..Default::default() });
+            let took = ms(began);
+            let c = app.covers();
+            (away, here) = (away + c.0, here + c.1);
+            if whole.is_none() && c.1 > 0 && c.0 == 0 { whole = Some(ms(start)) }
+            if i > 5 { (worst, sum, n) = (worst.max(took), sum + took, n + 1) }
+            std::thread::sleep(std::time::Duration::from_micros(16_600).saturating_sub(began.elapsed()));
+        }
+        println!("  scrolling: {:.2} ms a frame, {worst:.2} at worst; {} files read, {:.1} MB in all", sum / n as f64, count(1), count(2) as f64 / 1e6);
+        println!("  first screen whole after {:.0} ms; while scrolling {:.0}% of covers were there", whole.unwrap_or(f64::NAN), 100.0 * here as f64 / (here + away) as f64);
+        s.quit.store(true, Relaxed);
+    });
+    save_list(&s, host);
 }

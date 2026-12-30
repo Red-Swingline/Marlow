@@ -31,6 +31,10 @@ pub(crate) struct Line {
     turn: u64,
     from: u64,
     ask: Option<Ask>,
+    /// Where the screen wants to go in this book, and seconds to move, added
+    /// up until the sound thread sees them.
+    pub go: Option<u64>,
+    pub nudge: i64,
     pub now: Option<Arc<Now>>,
     pieces: VecDeque<Piece>,
     /// The book ends with the last piece.
@@ -43,6 +47,7 @@ impl Line {
         self.from = match a { Ask::Open(_, at) | Ask::Go(at) => at, Ask::Shut => 0 };
         if !matches!(a, Ask::Go(_)) {
             self.now = None;
+            (self.go, self.nudge) = (None, 0);
         }
         self.ask = Some(a);
         self.turn += 1;
@@ -151,8 +156,9 @@ pub(crate) struct Tap {
     pub ended: bool,
 }
 impl Tap {
-    /// Catches up with the line; true if it has moved elsewhere.
-    pub fn look(&mut self, s: &Shared) -> bool {
+    /// Catches up with the line: whether it has moved elsewhere, and, once
+    /// the book is open, where to go in it and how far to move.
+    pub fn look(&mut self, s: &Shared) -> (bool, Option<u64>, i64) {
         let mut q = s.line.lock();
         let moved = q.turn != self.turn;
         if moved {
@@ -161,7 +167,10 @@ impl Tap {
         if self.now.is_none() {
             self.now = q.now.clone();
         }
-        moved
+        if self.now.is_none() {
+            return (moved, None, 0);
+        }
+        (moved, q.go.take(), core::mem::take(&mut q.nudge))
     }
     fn moved(&mut self, q: &mut Line) {
         (self.turn, self.at, self.used, self.ended) = (q.turn, q.from, 0, false);

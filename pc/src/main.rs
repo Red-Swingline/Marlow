@@ -17,6 +17,8 @@ struct Pc {
     books: PathBuf,
     own: PathBuf,
     start: Instant,
+    /// Books opened, own files read, and their bytes: for `marlow shelf`.
+    count: [std::sync::atomic::AtomicU64; 3],
 }
 impl Host for Pc {
     type File = Disk;
@@ -24,10 +26,18 @@ impl Host for Pc {
         std::fs::read_dir(&self.books).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect()
     }
     fn open(&self, name: &str) -> Option<Disk> {
+        self.count[0].fetch_add(1, Relaxed);
         std::fs::File::open(self.books.join(name)).ok().map(Disk)
     }
     fn load(&self, key: &str) -> Option<Vec<u8>> {
-        std::fs::read(self.own.join(key)).ok()
+        let b = std::fs::read(self.own.join(key)).ok()?;
+        self.count[1].fetch_add(1, Relaxed);
+        self.count[2].fetch_add(b.len() as u64, Relaxed);
+        // Pretends to be an SD card of so many MB a second.
+        if let Some(mb) = std::env::var("MARLOW_SLOW").ok().and_then(|x| x.parse::<f64>().ok()) {
+            std::thread::sleep(Duration::from_secs_f64(0.004 + b.len() as f64 / 1e6 / mb));
+        }
+        Some(b)
     }
     fn save(&self, key: &str, b: &[u8]) -> bool {
         let side = self.own.join(format!("{key}.new"));
@@ -163,10 +173,15 @@ const KEYS: [(K, u32); 20] = [
 
 fn main() {
     let mut a: Vec<String> = std::env::args().skip(1).collect();
+    if a.len() == 2 && a[0] == "shelf" {
+        let own = PathBuf::from(std::env::var_os("MARLOW_HOME").expect("MARLOW_HOME says where to keep the cards"));
+        std::fs::create_dir_all(&own).unwrap();
+        return drill::shelf(&Pc { books: PathBuf::from(&a[1]), own, start: Instant::now(), count: Default::default() });
+    }
     if let Some(seed) = match &a[..] { [c, _] if c == "drill" => Some(0), [c, _, n] if c == "monkey" => n.parse().ok(), _ => None } {
         let own = std::env::temp_dir().join(format!("marlow-drill-{}", std::process::id()));
         std::fs::create_dir_all(&own).unwrap();
-        let host = Pc { books: PathBuf::from(&a[1]), own: own.clone(), start: Instant::now() };
+        let host = Pc { books: PathBuf::from(&a[1]), own: own.clone(), start: Instant::now(), count: Default::default() };
         if a[0] == "drill" { drill::drill(&host) } else { drill::monkey(&host, seed) }
         std::fs::remove_dir_all(own).unwrap();
         return;
@@ -183,7 +198,7 @@ fn main() {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share/marlow")
     });
     std::fs::create_dir_all(&own).unwrap();
-    let host = Arc::new(Pc { books, own, start: Instant::now() });
+    let host = Arc::new(Pc { books, own, start: Instant::now(), count: Default::default() });
     let s = Arc::new(Shared::new());
 
     let sdl = sdl2::init().unwrap();
@@ -240,6 +255,7 @@ fn main() {
     for h in hands {
         let _ = h.join();
     }
+    save_list(&s, &*host);
 }
 
 fn tour(app: &mut App, s: &Shared, host: &Pc, show: &mut Show, out: &std::path::Path) {

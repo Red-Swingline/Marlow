@@ -431,6 +431,9 @@ pub unsafe extern "C" fn marlow_work(m: *mut Marlow, which: u32) {
             hw_rest(if which == 3 { 20 } else { 50 });
         }
     }
+    if which == 0 {
+        save_list(s, &Switch);
+    }
 }
 
 /// Tells every thread to finish.

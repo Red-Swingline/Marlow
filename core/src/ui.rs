@@ -35,7 +35,7 @@ const LAMP: Rgba = rgb(0xffc35a);
 const WARN: Rgba = rgb(0xff9a86);
 
 /// Covers kept ready to draw.
-const SLOTS: usize = 24;
+pub const SLOTS: usize = 30;
 const COLS: usize = 4;
 const CELL: f32 = 180.0;
 const PITCH: f32 = 204.0;
@@ -74,6 +74,20 @@ enum Act {
     Road,
 }
 
+/// Room for one cover.
+#[derive(Default, Clone)]
+struct Slot {
+    /// Whose cover; empty if free.
+    name: String,
+    /// When it was last on screen or about to be, and which of the two.
+    wanted: u64,
+    soon: bool,
+    /// When it came on screen.
+    since: u64,
+    /// When the cover came; 0 is not yet.
+    came: u64,
+}
+
 pub struct App {
     pub canvas: Canvas,
     pub screen: Screen,
@@ -107,8 +121,9 @@ pub struct App {
     touching: Option<((f32, f32), (f32, f32), bool)>,
     acts: Vec<([f32; 4], Act)>,
     drag: Option<f32>,
-    // Covers: whose each slot is, and when it was last on screen
-    slots: Vec<(String, u64, bool)>,
+    /// The library as it last came, to see when it changes.
+    seen: Vec<Arc<Card>>,
+    slots: Vec<Slot>,
     drive: f32,
     input: Input,
 }
@@ -169,7 +184,8 @@ impl App {
             touching: None,
             acts: vec![],
             drag: None,
-            slots: vec![(String::new(), 0, false); SLOTS],
+            slots: vec![Slot::default(); SLOTS],
+            seen: Vec::new(),
             drive: 0.0,
             input: Input::default(),
         }
@@ -545,14 +561,14 @@ impl App {
 
         // News from the other threads. If one is busy with a list, next time.
         if let Some(all) = s.cards.try_lock() {
-            let same = all.len() == self.cards.len() && all.iter().all(|c| self.cards.iter().any(|m| Arc::ptr_eq(m, c)));
+            let same = all.len() == self.seen.len() && all.iter().zip(&self.seen).all(|(a, b)| Arc::ptr_eq(a, b));
             let new = (!same).then(|| all.clone());
             drop(all);
             if let Some(new) = new {
                 self.acts.clear(); // what was drawn may not be there any more
                 let first = self.cards.is_empty();
                 let keep = self.cards.get(self.focus).map(|c| c.name.clone());
-                self.cards = new;
+                (self.cards, self.seen) = (new.clone(), new);
                 self.focus = keep.and_then(|k| self.cards.iter().position(|c| c.name == k)).unwrap_or(0);
                 self.sort();
                 if first {
@@ -572,11 +588,12 @@ impl App {
         }
         let came = s.covers.try_lock().map(|mut c| core::mem::take(&mut *c)).unwrap_or_default();
         for (name, rgba) in came {
-            if let Some(i) = self.slots.iter().position(|x| x.0 == name) {
+            if let Some(i) = self.slots.iter().position(|x| x.name == name) {
                 if rgba.len() == COVER * COVER * 4 {
                     let side = COVER as u32;
                     self.canvas.patches.push(Patch { texture: i as u32 + 2, x: 0, y: 0, w: side, h: side, rgba });
-                    self.slots[i].2 = true;
+                    self.slots[i].came = self.now;
+                    self.moved = self.now;
                 }
             }
         }
@@ -611,6 +628,7 @@ impl App {
             Screen::Find => self.find(),
             Screen::Add => self.add(s),
         }
+        self.tidy_wants(s);
         if let Some((t, at)) = &self.note {
             let age = (self.now - at) as f32 / 1e6;
             let t = t.clone();
@@ -632,35 +650,95 @@ impl App {
         c.shade(0.0, 0.0, W, H, [rgb(0x070b18), rgb(0x070b18), rgb(0x121a36), rgb(0x121a36)]);
     }
 
-    fn cover(&mut self, s: &Shared, card: &Card, x: f32, y: f32, side: f32, a: f32) {
-        let mut found = self.slots.iter().position(|e| e.0 == card.name);
-        if found.is_none() && card.cover {
+    /// Covers on their way, and here.
+    pub fn covers(&self) -> (usize, usize) {
+        let on = |came: bool| self.slots.iter().filter(|e| e.wanted == self.now && !e.soon && (e.came != 0) == came).count();
+        (on(false), on(true))
+    }
+
+    /// After drawing: forgets covers that have scrolled away before they came,
+    /// and puts the ones on screen first (the last in line is the next to go).
+    fn tidy_wants(&mut self, s: &Shared) {
+        let mut want = s.want.lock();
+        if want.is_empty() {
+            return;
+        }
+        let slots = &mut self.slots;
+        want.retain(|n| {
+            let Some(e) = slots.iter_mut().find(|e| e.name == *n) else { return false };
+            let keep = e.wanted == self.now;
+            if !keep {
+                *e = Slot::default();
+            }
+            keep
+        });
+        // The newest on screen has the longest to be looked at. Of those that
+        // came together, the first in the library goes first.
+        let cards = &self.cards;
+        want.sort_by_cached_key(|n| {
+            let (soon, since) = slots.iter().find(|e| e.name == *n).map_or((true, 0), |e| (e.soon, e.since));
+            (!soon, since, core::cmp::Reverse(cards.iter().position(|c| c.name == *n)))
+        });
+    }
+
+    /// The slot a book's cover is in, or will be. `soon` is for one that is
+    /// not on screen yet: it is fetched after the others.
+    fn slot(&mut self, s: &Shared, card: &Card, soon: bool) -> Option<usize> {
+        if !card.cover {
+            return None;
+        }
+        let i = self.slots.iter().position(|e| e.name == card.name).or_else(|| {
             // Take the slot that has been out of sight longest.
-            let old = (0..SLOTS).min_by_key(|i| self.slots[*i].1).unwrap_or(0);
-            if self.slots[old].1 < self.before || self.slots[old].1 == 0 {
-                self.slots[old] = (card.name.clone(), self.now, false);
-                s.want.lock().push(card.name.clone());
-                found = Some(old);
+            let i = (0..SLOTS).min_by_key(|i| self.slots[*i].wanted)?;
+            if self.slots[i].wanted >= self.before && self.slots[i].wanted != 0 {
+                return None;
             }
+            self.slots[i] = Slot { name: card.name.clone(), ..Slot::default() };
+            s.want.lock().push(card.name.clone());
+            Some(i)
+        })?;
+        let e = &mut self.slots[i];
+        // The same cover can be on screen twice.
+        let was = e.soon || e.wanted < self.before || e.wanted == 0;
+        e.soon = soon && (e.soon || e.wanted != self.now);
+        if was && !e.soon {
+            e.since = self.now;
         }
-        if let Some(i) = found {
-            self.slots[i].1 = self.now;
-            if self.slots[i].2 {
-                return self.canvas.picture(i as u32 + 2, x, y, side, side, alpha([255; 4], a));
+        e.wanted = self.now;
+        Some(i)
+    }
+
+    fn cover(&mut self, s: &Shared, card: &Card, x: f32, y: f32, side: f32, a: f32) {
+        let slot = self.slot(s, card, false).filter(|i| self.slots[*i].came != 0);
+        let here = slot.map_or(0.0, |i| ((self.now - self.slots[i].came) as f32 / 180_000.0).min(1.0));
+        if here < 1.0 {
+            self.cloth(card, x, y, side, a);
+        }
+        if let Some(i) = slot {
+            if here < 1.0 {
+                self.moved = self.now;
             }
+            self.canvas.picture(i as u32 + 2, x, y, side, side, alpha([255; 4], a * here));
         }
-        // No picture: a plain cloth cover with the title on it.
+    }
+
+    /// Stands in for a cover: its average colour, or a plain cloth cover with
+    /// the title on it if there is none.
+    fn cloth(&mut self, card: &Card, x: f32, y: f32, side: f32, a: f32) {
+        if card.cover {
+            let [r, g, b] = card.tint;
+            let (top, low) = ([r, g, b, 255], [r / 4 * 3, g / 4 * 3, b / 4 * 3, 255]);
+            return self.canvas.shade(x, y, side, side, [alpha(top, a), alpha(top, a), alpha(low, a), alpha(low, a)]);
+        }
         let c = &mut self.canvas;
         c.shade(x, y, side, side, [alpha(DUSK, a), alpha(DUSK, a), alpha(rgb(0x141d3c), a), alpha(rgb(0x141d3c), a)]);
         c.rect(x + side * 0.06, y, side * 0.012, side, alpha(FAINT, a));
-        if !card.cover {
-            let size = (side * 0.1).max(16.0);
-            let lines = c.wrap(Face::Title, size, &card.title, side * 0.76, 4);
-            let mut ly = y + side * 0.24;
-            for l in lines {
-                c.text(Face::Title, size, x + side * 0.14, ly, alpha(INK, a), &l);
-                ly += size * 1.25;
-            }
+        let size = (side * 0.1).max(16.0);
+        let lines = c.wrap(Face::Title, size, &card.title, side * 0.76, 4);
+        let mut ly = y + side * 0.24;
+        for l in lines {
+            c.text(Face::Title, size, x + side * 0.14, ly, alpha(INK, a), &l);
+            ly += size * 1.25;
         }
     }
 
@@ -743,6 +821,9 @@ impl App {
         for (i, card) in cards.iter().enumerate() {
             let (x, y) = (GRID_X + (i % COLS) as f32 * PITCH, GRID_Y + (i / COLS) as f32 * ROW - self.scroll);
             if y < -ROW || y > H {
+                if y > -2.0 * ROW && y < H + ROW {
+                    self.slot(s, card, true); // one row ahead
+                }
                 continue;
             }
             if i == self.focus {
