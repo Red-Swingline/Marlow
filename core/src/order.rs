@@ -110,7 +110,7 @@ fn series(c: &Card) -> (&str, u32) {
 }
 
 /// The book that follows `c` in its series: the first after it that can be
-/// played and hasn't been finished. Of twins, the one last listened to.
+/// played, heard before or not. Of twins, the one last listened to.
 pub fn next(cards: &[Arc<Card>], places: &[Place], c: &Card) -> Option<Arc<Card>> {
     const NONE: u32 = 100_000_000;
     let (name, n) = series(c);
@@ -119,10 +119,9 @@ pub fn next(cards: &[Arc<Card>], places: &[Place], c: &Card) -> Option<Arc<Card>
         return None;
     }
     let place = |c: &Card| places.iter().find(|p| p.name == c.name);
-    let done = |n: u32| cards.iter().any(|o| series(o).1 == n && plain(series(o).0) == name && place(o).is_some_and(|p| p.done));
     cards
         .iter()
-        .filter(|o| o.problem.is_none() && (n + 1..NONE).contains(&series(o).1) && plain(series(o).0) == name && !done(series(o).1))
+        .filter(|o| o.problem.is_none() && (n + 1..NONE).contains(&series(o).1) && plain(series(o).0) == name)
         .min_by_key(|o| (series(o).1, Reverse(place(o).map_or(0, |p| p.turn)), o.name.clone()))
         .cloned()
 }

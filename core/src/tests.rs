@@ -834,8 +834,8 @@ fn the_next_book_is_the_next_one() {
     };
     assert_eq!(next(&all, &[], "1").as_deref(), Some("2.m4b"));
     assert_eq!(next(&all, &[place("2.mp3", 4, false)], "1").as_deref(), Some("2.mp3"));
-    // Finished as either kind of file, it is finished.
-    assert_eq!(next(&all, &[place("2.mp3", 4, true)], "1").as_deref(), Some("2.5"));
+    // Heard before, it still comes next.
+    assert_eq!(next(&all, &[place("2.mp3", 4, true)], "1").as_deref(), Some("2.mp3"));
     assert_eq!(next(&all, &[], "2.5").as_deref(), Some("5"));
     for n in ["5", "x", "n", "a"] { assert_eq!(next(&all, &[], n), None, "{n}"); }
     alloc::sync::Arc::make_mut(&mut all[0]).problem = Some("x");
@@ -1081,4 +1081,22 @@ fn a_short_book_is_not_finished_halfway() {
     b.to_end();
     b.wait(16.0);
     assert_eq!((b.open(), b.playing()), ("2.mp3".into(), true));
+}
+
+#[test]
+fn a_series_can_be_heard_again() {
+    use crate::ui::*;
+    let mut b = Bench::new(series_books());
+    b.press(A);
+    for round in 0..2 {
+        for n in ["1.mp3", "2.mp3", "3.mp3"] {
+            assert_eq!((b.open(), b.playing()), (n.into(), true), "round {round}");
+            b.to_end();
+            assert_eq!((b.app.screen, b.app.busy(&b.s)), (Screen::Done, n != "3.mp3"), "round {round}, {n}");
+            b.wait(16.0);
+        }
+        b.press(A); // to the library
+        // The last heard stands first.
+        b.press(RIGHT); b.press(RIGHT); b.press(A);
+    }
 }

@@ -20,7 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "0.1.0, test 16"
+#define VERSION "0.1.0, test 17"
 #define BOOKS "sdmc:/audiobooks"
 
 typedef struct Marlow Marlow;
