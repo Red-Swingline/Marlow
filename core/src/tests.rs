@@ -261,7 +261,10 @@ impl crate::Source for NoFile {
 }
 impl crate::Host for Cut {
     type File = NoFile;
-    fn list(&self) -> alloc::vec::Vec<alloc::string::String> { alloc::vec![] }
+    fn list(&self, _: &str) -> alloc::vec::Vec<alloc::string::String> { alloc::vec![] }
+    fn size(&self, _: &str) -> Option<u64> { None }
+    fn add(&self, _: &str, _: &[u8]) -> bool { false }
+    fn rename_book(&self, _: &str, _: &str) -> bool { false }
     fn open(&self, _: &str) -> Option<NoFile> { None }
     fn load(&self, _: &str) -> Option<alloc::vec::Vec<u8>> { None }
     fn save(&self, _: &str, _: &[u8]) -> bool { true }
@@ -301,7 +304,10 @@ fn failed_lookups_wait() {
 struct Disk(std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>, std::sync::Mutex<Vec<String>>, usize);
 impl crate::Host for Disk {
     type File = NoFile;
-    fn list(&self) -> Vec<String> { (0..self.2).map(|i| format!("{i}.m4b")).collect() }
+    fn size(&self, _: &str) -> Option<u64> { None }
+    fn add(&self, _: &str, _: &[u8]) -> bool { false }
+    fn rename_book(&self, _: &str, _: &str) -> bool { false }
+    fn list(&self, _: &str) -> Vec<String> { (0..self.2).map(|i| format!("{i}.m4b")).collect() }
     fn open(&self, _: &str) -> Option<NoFile> { Some(NoFile) }
     fn load(&self, k: &str) -> Option<Vec<u8>> { self.0.lock().unwrap().get(k).cloned() }
     fn save(&self, k: &str, b: &[u8]) -> bool {
@@ -417,7 +423,7 @@ fn mp3_frames_are_counted_the_same_from_anywhere() {
     let (x, mut ahead) = (book.mpeg.as_ref().unwrap(), Ahead::new(256 << 10));
     for n in (0..1000).rev() {
         let mut c = x.seek(&mut ahead, &mut m, n);
-        let Step::Frame(at, _) = x.step(&mut ahead, &mut m, &mut c.at) else { panic!("{n}") };
+        let Step::Frame(at, _) = x.next(&mut ahead, &mut m, &mut c) else { panic!("{n}") };
         assert_eq!(at, starts[n], "frame {n}");
     }
     // Another file's index is refused, and so is a broken one.
@@ -549,5 +555,168 @@ fn the_library_in_every_order() {
             }
             assert_eq!((s.down(0, 1), s.skip(0, true), s.skip(0, false)).2, 0);
         }
+    }
+}
+
+#[test]
+fn files_are_sorted_into_books() {
+    use crate::folder::*;
+    let l = |x: &[&str]| x.iter().map(|s| String::from(*s)).collect::<Vec<_>>();
+    assert_eq!(
+        books(l(&["b.m4b", "One/2.mp3", "One/10.mp3", "One/cover.jpg", "A/B/CD1/1.mp3", "A/B/Disc 02/1.mp3", "A/lone.MP3", "x.zip", "CD1/1.mp3", "CD1/2.mp3",
+            "._b.m4b", ".hidden/1.mp3", ".hidden/2.mp3", "A/c.m4a", "notes.txt", "Party 1/1.mp3", "b.m4b.99-x.part", "up/../1.mp3"])),
+        l(&["A/B/", "A/c.m4a", "A/lone.MP3", "CD1/", "One/", "Party 1/1.mp3", "b.m4b", "x.zip"])
+    );
+    let mut n = l(&["10 b.mp3", "2 a.mp3", "CD2/1.mp3", "CD10/1.mp3", "cd1/9.mp3", "02 a.mp3", "1.mp3", "Ünd.mp3", "99999999999999999999999.mp3"]);
+    n.sort_by(|a, b| natural(a, b));
+    assert_eq!(n, l(&["1.mp3", "02 a.mp3", "2 a.mp3", "10 b.mp3", "99999999999999999999999.mp3", "cd1/9.mp3", "CD2/1.mp3", "CD10/1.mp3", "Ünd.mp3"]));
+}
+
+/// A card in memory that can be made to fail after so many writes.
+struct Ram(std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>, core::sync::atomic::AtomicUsize);
+struct RamFile(std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>, String);
+impl crate::Source for RamFile {
+    fn len(&mut self) -> u64 { self.0.lock().unwrap().get(&self.1).map_or(0, |b| b.len() as u64) }
+    fn read_at(&mut self, at: u64, b: &mut [u8]) -> bool {
+        let all = self.0.lock().unwrap();
+        let Some(s) = all.get(&self.1).and_then(|s| s.get(at as usize..)).and_then(|s| s.get(..b.len())) else { return false };
+        b.copy_from_slice(s);
+        true
+    }
+    fn other(&self, name: &str) -> Option<Self> { Some(RamFile(self.0.clone(), name.into())) }
+}
+impl crate::Host for Ram {
+    type File = RamFile;
+    fn list(&self, f: &str) -> Vec<String> { self.0.lock().unwrap().keys().filter_map(|k| k.strip_prefix(f)).filter(|k| !k.starts_with("own:")).map(String::from).collect() }
+    fn size(&self, n: &str) -> Option<u64> { self.0.lock().unwrap().get(n).map(|b| b.len() as u64) }
+    fn open(&self, n: &str) -> Option<RamFile> { self.size(n).map(|_| RamFile(self.0.clone(), n.into())) }
+    fn load(&self, k: &str) -> Option<Vec<u8>> { self.0.lock().unwrap().get(&format!("own:{k}")).cloned() }
+    fn save(&self, k: &str, b: &[u8]) -> bool { self.0.lock().unwrap().insert(format!("own:{k}"), b.to_vec()); true }
+    fn add(&self, n: &str, b: &[u8]) -> bool {
+        use core::sync::atomic::Ordering::Relaxed;
+        let left = self.1.load(Relaxed);
+        self.1.store(left.saturating_sub(1), Relaxed);
+        if left > 0 { self.0.lock().unwrap().entry(n.into()).or_default().extend(b) }
+        left > 0
+    }
+    fn rename_book(&self, a: &str, b: &str) -> bool {
+        let mut m = self.0.lock().unwrap();
+        if m.contains_key(b) { return false }
+        let Some(x) = m.remove(a) else { return false };
+        m.insert(b.into(), x);
+        true
+    }
+    fn delete_book(&self, n: &str) -> bool { self.0.lock().unwrap().remove(n).is_some() }
+    fn delete_own(&self, k: &str) { self.0.lock().unwrap().remove(&format!("own:{k}")); }
+    fn micros(&self) -> u64 { 0 }
+    fn random(&self) -> u64 { 4 }
+    fn fetch(&self, _: &str, _: usize) -> Result<Vec<u8>, String> { Err("no".into()) }
+    fn rest(&self) {}
+}
+fn crc32(b: &[u8]) -> u32 {
+    !b.iter().fold(!0u32, |c, b| (0..8).fold(c ^ *b as u32, |c, _| if c & 1 != 0 { c >> 1 ^ 0xedb88320 } else { c >> 1 }))
+}
+fn make_zip(files: &[(&str, &[u8])], squeeze: bool) -> Vec<u8> {
+    let (mut b, mut list) = (vec![], vec![]);
+    for (n, d) in files {
+        let z = if squeeze { miniz_oxide::deflate::compress_to_vec(d, 6) } else { d.to_vec() };
+        let at = b.len() as u32;
+        let mut h = [20, 0, 0, 0, if squeeze { 8 } else { 0 }, 0, 0, 0, 0, 0].to_vec();
+        for x in [crc32(d), z.len() as u32, d.len() as u32] { h.extend(x.to_le_bytes()) }
+        h.extend([n.len() as u8, 0, 0, 0]);
+        b.extend(b"PK\x03\x04"); b.extend(&h); b.extend(n.bytes()); b.extend(z);
+        list.extend(b"PK\x01\x02\x14\0"); list.extend(&h); list.extend([0; 10]); list.extend(at.to_le_bytes()); list.extend(n.bytes());
+    }
+    let (at, n) = (b.len() as u32, files.len() as u8);
+    b.extend(&list);
+    b.extend(b"PK\x05\x06\0\0\0\0"); b.extend([n, 0, n, 0]); b.extend((list.len() as u32).to_le_bytes()); b.extend(at.to_le_bytes()); b.extend([0, 0]);
+    b
+}
+/// MP3s of different lengths, the last with frames of every size.
+fn some_mp3s() -> Vec<(&'static str, Vec<u8>)> {
+    let tag = |t: &str, n: &str| id3(&[(b"TIT2", [&[0], t.as_bytes()].concat()), (b"TALB", b"\0The Book".to_vec()), (b"TPE1", b"\0Writer".to_vec()), (b"TRCK", [&[0], n.as_bytes()].concat())]);
+    ["one", "two", "three"].iter().zip(["b/x one.mp3", "b/a two.mp3", "b/m three.mp3"]).enumerate().map(|(i, (t, n))| {
+        let mut b = tag(t, &format!("{}/3", i + 1));
+        for k in 0..300 + i * 7 { b.extend(mp3_frame(if i == 2 { (k * 7 % 14 + 1) as u8 } else { 5 }, false)) }
+        (n, b)
+    }).collect()
+}
+#[test]
+fn folders_and_zips_become_one_book() {
+    use crate::{engine::*, folder, shelf, Host};
+    let mp3s = some_mp3s();
+    let files: Vec<_> = mp3s.iter().map(|(n, b)| (*n, &b[..])).collect();
+    let ram = |all: Vec<(&str, Vec<u8>)>, writes: usize| Ram(std::sync::Arc::new(std::sync::Mutex::new(all.into_iter().map(|(n, b)| (n.into(), b)).collect())), writes.into());
+    let look = |d: &Ram| {
+        let s = Shared::new();
+        while librarian(&s, d) {}
+        save_list(&s, d);
+        let c = s.cards.lock().clone();
+        assert_eq!(c.len(), 1);
+        (*c[0]).clone()
+    };
+    let right = |d: &Ram, name: &str| {
+        let c = look(d);
+        assert_eq!((&c.name[..], &c.title[..], &c.author[..], c.problem), (name, "The Book", "Writer", None));
+        let mut f = folder::source(d, name).unwrap();
+        assert_eq!(f.size, c.size);
+        let b = shelf::open(d, name, &mut f).ok().unwrap();
+        // In the order of their tracks, as their names have no numbers.
+        let chapters: Vec<_> = b.chapters.iter().map(|c| (c.start / 1152, &c.title[..])).collect();
+        assert_eq!((b.packets, &chapters[..]), (921, &[(0, "one"), (300, "two"), (607, "three")][..]));
+        c
+    };
+    let loose = || mp3s.iter().map(|(n, b)| (*n, b.clone())).collect::<Vec<_>>();
+    let d = ram(loose(), 0);
+    let c = right(&d, "b/");
+    // Another start finds it as it was; a changed file is noticed.
+    assert_eq!(look(&d), c);
+    d.0.lock().unwrap().get_mut("b/a two.mp3").unwrap().extend(mp3_frame(5, false));
+    let mut f = folder::source(&d, "b/").unwrap();
+    assert_eq!(shelf::open(&d, "b/", &mut f).err(), Some(crate::m4b::Error::NeedsScan));
+
+    right(&ram(vec![("z.zip", make_zip(&files, false))], 0), "z.zip");
+    let squeezed = make_zip(&files, true);
+    let d = ram(vec![("z.zip", squeezed.clone())], 99);
+    right(&d, "z.zip");
+    let done = d.0.lock().unwrap()["z.zip"].clone();
+    // The power goes after any write: next time it all comes right.
+    for n in 0..99 - d.1.load(core::sync::atomic::Ordering::Relaxed) {
+        let d = ram(vec![("z.zip", squeezed.clone())], n);
+        assert_eq!(look(&d).problem, Some(shelf::NO_ROOM), "{n}");
+        assert_eq!(d.list(""), ["z.zip"]);
+        d.1.store(99, core::sync::atomic::Ordering::Relaxed);
+        d.0.lock().unwrap().insert("z.zip.unpack".into(), done[..n * 9].to_vec());
+        right(&d, "z.zip");
+        assert_eq!(d.list(""), ["z.zip"]);
+    }
+    right(&ram(vec![("z.zip.unpack", done.clone())], 0), "z.zip");
+    // Damaged in any way, it is refused, or is still a book; nothing crashes.
+    let mut r = 5u64;
+    for i in 0..3000 {
+        r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let whole = if i % 2 == 0 { &squeezed } else { &done };
+        let mut b = whole.clone();
+        // Half of the time in the list at the end.
+        let k = if i % 4 < 2 { b.len() - 1 - (r >> 33) as usize % 230 } else { (r >> 33) as usize % b.len() };
+        b[k] = (r >> 20) as u8;
+        if i % 7 == 0 { b.truncate(k) }
+        look(&ram(vec![("z.zip", b)], 99));
+    }
+}
+#[test]
+fn deleting_a_folder_leaves_what_is_not_the_book() {
+    use crate::{engine::*, Host};
+    for extra in [None, Some("b/notes.txt")] {
+        let mut all: std::collections::BTreeMap<String, Vec<u8>> = some_mp3s().into_iter().map(|(n, b)| (n.into(), b)).collect();
+        all.insert("b/cover.jpg".into(), vec![1]);
+        all.insert("other.mp3".into(), some_mp3s().remove(0).1);
+        if let Some(x) = extra { all.insert(x.into(), vec![1]); }
+        let (d, s) = (Ram(std::sync::Arc::new(std::sync::Mutex::new(all)), 0.into()), Shared::new());
+        while librarian(&s, &d) {}
+        *s.erase.lock() = Some("b/".into());
+        while librarian(&s, &d) {}
+        assert_eq!(*s.erased.lock(), Some(true));
+        assert_eq!(d.list(""), if extra.is_some() { vec!["b/cover.jpg", "b/notes.txt", "other.mp3"] } else { vec!["other.mp3"] });
     }
 }

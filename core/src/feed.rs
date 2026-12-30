@@ -1,7 +1,7 @@
 //! Reading ahead. The feeder thread is the only one that reads the open book:
 //! it decodes some seconds in advance into a `Line`, and the sound thread
 //! takes the finished sound from there. So a slow card is not heard.
-use crate::{engine::*, m4b::Error, player::{Player, RATE}, shelf, Host, Source};
+use crate::{engine::*, folder::{self, Whole}, m4b::Error, player::{Player, RATE}, shelf, Host};
 use alloc::{collections::VecDeque, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering::Relaxed;
 
@@ -60,7 +60,7 @@ impl Line {
 
 /// Owned by the feeder thread.
 pub struct Feed<H: Host> {
-    player: Option<Player<H::File>>,
+    player: Option<Player<Whole<H::File>>>,
     turn: u64,
     full: bool,
 }
@@ -124,11 +124,11 @@ impl<H: Host> Feed<H> {
     }
 
     fn open(&mut self, s: &Shared, host: &H, name: String, at: u64) {
-        self.player = host.open(&name).and_then(|mut f| {
+        self.player = folder::source(host, &name).and_then(|mut f| {
             let b = shelf::open(host, &name, &mut f);
             if matches!(b, Err(Error::NeedsScan)) {
                 // Its index is gone: have the librarian make the card again.
-                host.save(&shelf::key(&name, f.len()), b"");
+                host.save(&shelf::key(&name, f.size), b"");
                 s.cards.lock().retain(|c| c.name != name);
                 s.look_again.store(true, Relaxed);
             }

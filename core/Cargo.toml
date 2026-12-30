@@ -8,6 +8,7 @@ edition = "2021"
 aac = { path = "../aac" }
 ab_glyph = { version = "0.2.33", default-features = false, features = ["libm", "variable-fonts"] }
 libm = "0.2"
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 mp3 = { path = "../mp3" }
 qrcodegen-no-heap = "1.8"
 serde_json = { version = "1", default-features = false, features = ["alloc"] }

@@ -12,6 +12,7 @@ pub mod mpeg;
 pub mod order;
 pub mod player;
 pub mod shelf;
+pub mod folder;
 pub mod stretch;
 #[cfg(test)]
 mod tests;
@@ -26,18 +27,30 @@ pub trait Source {
     fn len(&mut self) -> u64;
     /// Fills `buf` from `at`, or returns false.
     fn read_at(&mut self, at: u64, buf: &mut [u8]) -> bool;
+    /// Opens another file of the audiobook folder.
+    fn other(&self, _name: &str) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
 }
 
 /// What the app needs from the machine. Called from several threads.
 pub trait Host: Sync {
     type File: Source;
-    /// File names in the audiobook folder.
-    fn list(&self) -> Vec<String>;
+    /// The path of every file in the audiobook folder and those inside it, or
+    /// in one of those (its path ends with a slash), as seen from there.
+    fn list(&self, folder: &str) -> Vec<String>;
+    fn size(&self, name: &str) -> Option<u64>;
     fn open(&self, name: &str) -> Option<Self::File>;
     /// Marlow's own small files. `save` must replace the old one safely.
     fn load(&self, key: &str) -> Option<Vec<u8>>;
     fn save(&self, key: &str, bytes: &[u8]) -> bool;
-    /// Deletes a book for good; false if it is still there.
+    /// Adds to the end of a file among the books, making it if needed.
+    fn add(&self, name: &str, data: &[u8]) -> bool;
+    fn rename_book(&self, from: &str, to: &str) -> bool;
+    /// Deletes a file for good, or an empty folder; false if it is still there.
     fn delete_book(&self, name: &str) -> bool;
     /// Deletes one of Marlow's own files, if there is one.
     fn delete_own(&self, key: &str);

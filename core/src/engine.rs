@@ -4,13 +4,14 @@
 //! books up, and the web thread takes uploads. The screen only ever leaves notes for them.
 use crate::{
     feed::{Ask, Line, Tap},
+    folder,
     m4b::Chapter,
     player::RATE,
     meta::{self, Found},
     shelf::{self, Card, Looked},
     stretch::{Stretch, HOP},
-    web::{safe_name, Conn, Server, Store},
-    Host, Source,
+    web::{Conn, Server, Store},
+    Host,
 };
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -70,7 +71,7 @@ pub struct Shared {
     pub covers: Mutex<Vec<(String, Vec<u8>)>>,
     pub places: Mutex<Option<Vec<u8>>>,
     /// A book to delete, and whether that worked.
-    erase: Mutex<Option<String>>,
+    pub(crate) erase: Mutex<Option<String>>,
     pub erased: Mutex<Option<bool>>,
     /// Look books up online.
     pub online: AtomicBool,
@@ -281,9 +282,9 @@ pub fn librarian<H: Host>(s: &Shared, host: &H) -> bool {
         return true;
     }
     if s.look_again.swap(false, Relaxed) {
-        let mut names = host.list();
-        names.retain(|n| safe_name(n).is_some());
-        names.sort_unstable();
+        let mut all = host.list("");
+        folder::rescue(host, &mut all);
+        let names = folder::books(all);
         let here = |n: &String| names.binary_search(n).is_ok();
         let first = !s.scanned.load(Relaxed) && s.cards.lock().is_empty();
         if first {
@@ -305,8 +306,8 @@ pub fn librarian<H: Host>(s: &Shared, host: &H) -> bool {
             if had.is_some() && !first {
                 continue;
             }
-            let Some(mut f) = host.open(n) else { continue };
-            let size = f.len();
+            let Some(f) = folder::source(host, n) else { continue };
+            let size = f.size;
             if had == Some(size) {
                 continue;
             }
@@ -316,13 +317,14 @@ pub fn librarian<H: Host>(s: &Shared, host: &H) -> bool {
             let card = match shelf::load_card(host, n, size) {
                 Some(c) => c,
                 None => {
-                    let made = shelf::make_card(host, n, &mut f, &mut || {
+                    let made = shelf::make_card(host, n, f, &mut || {
                         while errand(s, host) {}
                         !s.quit.load(Relaxed)
                     });
-                    let Some((mut c, px)) = made else { continue };
-                    c.size = size;
-                    shelf::save_card(host, &c, &px);
+                    let Some((c, px)) = made else { continue };
+                    if c.problem != Some(shelf::NO_ROOM) {
+                        shelf::save_card(host, &c, &px);
+                    }
                     c
                 }
             };
@@ -369,14 +371,31 @@ fn erase<H: Host>(s: &Shared, host: &H, name: &str) -> bool {
         }
         host.rest();
     }
-    let Some(size) = host.open(name).map(|mut f| f.len()) else { return false };
+    let Some(size) = folder::source(host, name).map(|f| f.size) else { return false };
     // Another thread may be reading it for a moment.
-    let gone = safe_name(name).is_some() && (0..20).any(|i| {
+    let delete = |name: &str| (0..20).any(|i| {
         if i > 0 {
             host.rest();
         }
         host.delete_book(name)
     });
+    let gone = if name.ends_with('/') {
+        let (files, pictures) = folder::members(host, name);
+        // The rest of the folder is not ours; it stays, and so does the folder.
+        let gone = files.iter().all(|f| delete(f));
+        if gone && host.list(name).len() == pictures.len() {
+            pictures.iter().for_each(|p| { host.delete_book(p); });
+            let mut dirs: Vec<&str> = files.iter().chain(&pictures).filter_map(|f| Some(&f[..=f.rfind('/')?])).collect();
+            dirs.sort_unstable();
+            dirs.dedup();
+            // The inner ones first.
+            dirs.iter().rev().for_each(|d| { host.delete_book(d); });
+            host.delete_book(name);
+        }
+        gone
+    } else {
+        delete(name)
+    };
     if gone {
         s.cards.lock().retain(|c| c.name != name);
         stale(s, host);

@@ -3,6 +3,7 @@
 //! in one list, so a big library opens with one read; covers are only read
 //! when they are about to be seen.
 use crate::{
+    folder::{self, Whole},
     m4b::{Book, Error},
     meta, mpeg,
     Host, Source,
@@ -103,6 +104,9 @@ pub struct Card {
 impl Card {
     /// "MP3", from the end of the name.
     pub fn kind(&self) -> String {
+        if self.name.ends_with('/') {
+            return "MP3 folder".into();
+        }
         self.name.rsplit_once('.').map_or(String::new(), |x| x.1.to_uppercase())
     }
 }
@@ -118,6 +122,12 @@ pub enum Looked {
 
 const LOCKED: &str = "Copy-protected";
 const BROKEN: &str = "Can't be played";
+const MIXED: &str = "Its MP3s don't match";
+const SEVERAL: &str = "Several books in one zip";
+/// Not kept: there may be room next time.
+pub const NO_ROOM: &str = "No room to unpack it";
+/// As numbered in the cards.
+const PROBLEMS: [Option<&str>; 6] = [None, Some(LOCKED), Some(BROKEN), Some(MIXED), Some(SEVERAL), Some(NO_ROOM)];
 
 /// The name of the small copy of book `name`.
 pub fn key(name: &str, size: u64) -> String {
@@ -139,39 +149,99 @@ pub fn cover_key(name: &str, size: u64) -> String {
 }
 
 /// Opens a book, with its index if it needs one.
-pub fn open(host: &impl Host, name: &str, src: &mut dyn Source) -> Result<Book, Error> {
-    match Book::open(src) {
+pub fn open<S: Source>(host: &impl Host, name: &str, src: &mut Whole<S>) -> Result<Book, Error> {
+    if let Some(e) = src.trouble {
+        return Err(e);
+    }
+    match if src.many { Err(Error::NeedsScan) } else { Book::open(src) } {
         Err(Error::NeedsScan) => {
-            let b = host.load(&index_key(name, src.len())).ok_or(Error::NeedsScan)?;
-            Book::open_with(src, Some(&b))
+            let b = host.load(&index_key(name, src.size)).ok_or(Error::NeedsScan)?;
+            with(src, &b)
         }
         r => r,
     }
 }
+fn with<S: Source>(src: &mut Whole<S>, index: &[u8]) -> Result<Book, Error> {
+    if !src.many {
+        return Book::open_with(src, Some(index));
+    }
+    let sign = src.sign();
+    mpeg::open_parts(src, Some(index), sign)
+}
+
+/// Puts an uploaded file among the books, if it is one; else deletes it.
+pub fn accept(host: &impl Host, part: &str, name: &str) -> Result<(), &'static str> {
+    const SAVE: &str = "Couldn't save it to the SD card.";
+    let r = {
+        let mut f = folder::source_as(host, part, name).ok_or(SAVE)?;
+        match f.trouble {
+            Some(e) => Err(e),
+            None if f.many => Ok(()),
+            None => Book::open(&mut f).map(|_| ()),
+        }
+    };
+    let why = match r {
+        // The library does what these still need.
+        Ok(()) | Err(Error::NeedsScan | Error::Packed) => return if host.rename_book(part, name) { Ok(()) } else { Err(SAVE) },
+        Err(Error::Locked) => "This book is copy-protected, so Marlow can't play it.",
+        Err(Error::Several) => "There are several books in this zip. Add them one by one.",
+        Err(_) => "This isn't an audiobook Marlow can play.",
+    };
+    host.delete_book(part);
+    Err(why)
+}
 
 /// Reads a book's card from the book itself, with its cover as RGB. May need
 /// to read all of an MP3 first; `go_on` is asked often, and None is a stop.
-pub fn make_card(host: &impl Host, name: &str, src: &mut dyn Source, go_on: &mut dyn FnMut() -> bool) -> Option<(Card, Vec<u8>)> {
-    let mut book = open(host, name, src);
+pub fn make_card<H: Host>(host: &H, name: &str, mut src: Whole<H::File>, go_on: &mut dyn FnMut() -> bool) -> Option<(Card, Vec<u8>)> {
+    let mut book = open(host, name, &mut src);
+    if matches!(book, Err(Error::Packed)) {
+        let size = src.size;
+        drop(src); // or the card couldn't replace it
+        let done = folder::unpack(host, name, go_on)?;
+        src = folder::source(host, name)?;
+        book = match done {
+            Ok(()) => open(host, name, &mut src),
+            Err(e) => {
+                let mut c = card(name, Err(e), None);
+                c.0.size = size;
+                return Some(c);
+            }
+        };
+    }
     if matches!(book, Err(Error::NeedsScan)) {
         let mut stopped = false;
-        let made = mpeg::scan(src, &mut || {
+        let mut go_on = || {
             stopped = !go_on();
             !stopped
-        });
+        };
+        let made = if src.many {
+            let (files, sign) = (src.parts.iter().map(|p| (p.name.clone(), p.at, p.size)).collect::<Vec<_>>(), src.sign());
+            mpeg::scan_parts(&mut src, &files, sign, &mut go_on)
+        } else {
+            mpeg::scan(&mut src, &mut go_on).map(Ok)
+        };
         if stopped {
             return None;
         }
-        if let Some(b) = made {
-            host.save(&index_key(name, src.len()), &b);
-            book = Book::open_with(src, Some(&b));
+        match made {
+            Some(Ok(b)) => {
+                host.save(&index_key(name, src.size), &b);
+                book = with(&mut src, &b);
+            }
+            Some(Err(e)) => book = Err(e),
+            None => {}
         }
     }
-    Some(card(name, book))
+    let art = if book.as_ref().is_ok_and(|b| b.cover().is_none()) { src.art() } else { None };
+    let mut c = card(name, book, art);
+    c.0.size = src.size;
+    Some(c)
 }
 
-fn card(name: &str, book: Result<Book, Error>) -> (Card, Vec<u8>) {
-    let stem = name.rsplit_once('.').map_or(name, |x| x.0);
+fn card(name: &str, book: Result<Book, Error>, art: Option<Vec<u8>>) -> (Card, Vec<u8>) {
+    let last = name.trim_end_matches('/').rsplit('/').next().unwrap_or(name);
+    let stem = if name.ends_with('/') { last } else { last.rsplit_once('.').map_or(last, |x| x.0) };
     let mut c = Card { name: name.into(), title: stem.into(), ..Card::default() };
     match book {
         Ok(b) if b.mpeg.is_some() || aac::Decoder::new(&b.config).is_ok() => {
@@ -185,12 +255,15 @@ fn card(name: &str, book: Result<Book, Error>) -> (Card, Vec<u8>) {
             (c.series, c.asin) = (b.series.clone(), b.asin.clone());
             c.length = b.length();
             c.rate = b.rate;
-            if let Some(px) = b.cover().and_then(picture) {
+            if let Some(px) = b.cover().or(art.as_deref()).and_then(picture) {
                 (c.cover, c.tint) = (true, tint(&px));
                 return (c, px);
             }
         }
         Err(Error::Locked) => c.problem = Some(LOCKED),
+        Err(Error::Mixed) => c.problem = Some(MIXED),
+        Err(Error::NoRoom) => c.problem = Some(NO_ROOM),
+        Err(Error::Several) => c.problem = Some(SEVERAL),
         _ => c.problem = Some(BROKEN),
     }
     (c, Vec::new())
@@ -200,11 +273,7 @@ pub fn pack(c: &Card) -> Vec<u8> {
     let mut b = b"MRL4".to_vec();
     b.extend(c.length.to_le_bytes());
     b.extend(c.rate.to_le_bytes());
-    b.push(match c.problem {
-        None => 0,
-        Some(LOCKED) => 1,
-        _ => 2,
-    });
+    b.push(PROBLEMS.iter().position(|p| *p == c.problem).unwrap_or(2) as u8);
     b.push(c.looked as u8);
     for s in [&c.title, &c.author, &c.narrator, &c.series, &c.year, &c.about, &c.asin] {
         let s = &s.as_bytes()[..s.len().min(u16::MAX as usize)];
@@ -257,7 +326,9 @@ pub fn unpack_list(b: &[u8]) -> Option<Vec<Card>> {
         let size = u64::from_le_bytes(rest.get(8..16)?.try_into().ok()?);
         let text = core::str::from_utf8(rest.get(16..16 + name)?).ok()?;
         let (c, _) = unpack(text, rest.get(16 + name..16 + name + card)?)?;
-        all.push(Card { size, ..c });
+        if c.problem != Some(NO_ROOM) {
+            all.push(Card { size, ..c });
+        }
         rest = &rest[16 + name + card..];
     }
     Some(all)
@@ -290,7 +361,12 @@ pub fn load_cover(host: &impl Host, name: &str, size: u64) -> Option<Vec<u8>> {
     if let Some(b) = host.load(&key).filter(|b| b.len() == COVER * COVER * 3) {
         return Some(b);
     }
-    let px = picture(open(host, name, &mut host.open(name)?).ok()?.cover()?)?;
+    let mut src = folder::source(host, name)?;
+    let book = open(host, name, &mut src).ok()?;
+    let px = match book.cover() {
+        Some(b) => picture(b),
+        None => picture(&src.art()?),
+    }?;
     host.save(&key, &px);
     Some(px)
 }
@@ -327,7 +403,7 @@ pub fn unpack(name: &str, b: &[u8]) -> Option<(Card, Vec<u8>)> {
         author,
         length: u64::from_le_bytes(head[..8].try_into().ok()?),
         rate: u32::from_le_bytes(head[8..12].try_into().ok()?),
-        problem: [None, Some(LOCKED), Some(BROKEN)].get(head[12] as usize).copied().flatten(),
+        problem: PROBLEMS.get(head[12] as usize).copied().flatten(),
         cover,
         narrator,
         series,

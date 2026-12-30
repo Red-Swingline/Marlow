@@ -74,10 +74,10 @@ u64 hw_free(void) {
     struct statvfs v;
     return statvfs("sdmc:/", &v) == 0 ? (u64)v.f_bsize * v.f_bavail : 0;
 }
-void hw_list(void (*each)(void *, const char *), void *to) {
-    DIR *d = opendir(BOOKS);
+void hw_list(const char *path, void (*each)(void *, const char *, bool), void *to) {
+    DIR *d = opendir(path);
     if (!d) return;
-    for (struct dirent *e; (e = readdir(d));) each(to, e->d_name);
+    for (struct dirent *e; (e = readdir(d));) each(to, e->d_name, e->d_type == DT_DIR);
     closedir(d);
 }
 u64 hw_micros(void) { return armTicksToNs(armGetSystemTick()) / 1000; }

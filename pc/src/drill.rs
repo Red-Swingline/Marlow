@@ -2,11 +2,11 @@
 //! without waiting for real time. `marlow monkey FOLDER SEED`: presses
 //! everything at random.
 use crate::Pc;
-use marlow_core::{engine::*, feed::{Feed, FULL}, player::Player, shelf, ui::*, Host};
+use marlow_core::{folder, engine::*, feed::{Feed, FULL}, player::Player, shelf, ui::*, Host};
 use std::sync::atomic::Ordering::Relaxed;
 
 pub fn drill(host: &Pc) {
-    let mut names: Vec<_> = host.list().into_iter().filter(|n| n.ends_with(".m4b") || n.ends_with(".mp3")).collect();
+    let mut names: Vec<_> = folder::books(host.list(""));
     names.sort();
     let lib = Shared::new();
     librarian(&lib, host); // makes the index some MP3s need
@@ -84,7 +84,7 @@ pub fn drill(host: &Pc) {
         s.play.store(true, Relaxed);
         run(&s, 1.0);
         assert!(!s.ended.load(Relaxed));
-        let open = || std::fs::read_dir("/proc/self/fd").unwrap().flatten().filter_map(|f| std::fs::read_link(f.path()).ok()).filter(|p| p.ends_with(name)).count();
+        let open = || std::fs::read_dir("/proc/self/fd").unwrap().flatten().filter_map(|f| std::fs::read_link(f.path()).ok()).filter(|p| p.to_string_lossy().contains(name.trim_end_matches('/'))).count();
         assert!(open() == 1 && s.dry.load(Relaxed) == 1);
         s.erase("not a book.m4b", true);
         run(&s, 0.01);
@@ -140,7 +140,7 @@ fn races(host: &Pc, names: &[String]) {
     let s = Shared::new();
     let deck = std::sync::Mutex::new(Deck::default());
     let mut own: Vec<_> = names.iter().map(|n| {
-        let mut f = host.open(n).unwrap();
+        let mut f = folder::source(host, n).unwrap();
         Player::new(shelf::open(host, n, &mut f).unwrap(), f).unwrap()
     }).collect();
     let mut r = 0x9e3779b97f4a7c15u64;
@@ -299,7 +299,7 @@ pub fn monkey(real: &Pc, seed: u64) {
 pub fn shelf(host: &Pc) {
     use std::time::Instant;
     let count = |i: usize| host.count[i].load(Relaxed);
-    let all = host.list().len();
+    let all = host.list("").len();
     let (s, start) = (Shared::new(), Instant::now());
     s.online.store(false, Relaxed);
     let mut app = App::new(host, &s);
@@ -331,4 +331,48 @@ pub fn shelf(host: &Pc) {
         s.quit.store(true, Relaxed);
     });
     save_list(&s, host);
+}
+
+/// `marlow parts FOLDER`: books of several files must sound, everywhere, just
+/// like each file by itself, and play from one into the next.
+pub fn parts(host: &Pc) {
+    let s = Shared::new();
+    while librarian(&s, host) {}
+    save_list(&s, host);
+    let cards = s.cards.lock().clone();
+    for c in &cards {
+        let f = folder::source(host, &c.name).unwrap();
+        println!("  {:?}: {} by {}, {:.2} h, {} parts, cover {}, {} bytes, {:?}", c.name, c.title, c.author, c.length as f64 / c.rate.max(1) as f64 / 3600.0, f.parts.len(), c.cover, c.size, c.problem);
+        if c.problem.is_some() || !f.many { continue }
+        let mut raw = f.parts.iter().map(|p| (p.name.clone(), p.at, p.size)).collect::<Vec<_>>();
+        let t = std::time::Instant::now();
+        let mut f = folder::source(host, &c.name).unwrap();
+        let mut all = Player::new(shelf::open(host, &c.name, &mut f).unwrap(), f).unwrap();
+        println!("    opens in {:.1} ms; {:?} ... {:?}", t.elapsed().as_secs_f64() * 1e3, all.book.chapters[0].title, all.book.chapters.last().unwrap().title);
+        if raw.len() != all.book.chapters.len() { println!("    {} chapters", all.book.chapters.len()); continue }
+        let mut src = folder::source(host, &c.name).unwrap();
+        let (mut a, mut b, mut worst) = (vec![0f32; 9600], vec![0f32; 9600], 0f32);
+        for (i, (name, at, size)) in raw.drain(..).enumerate() {
+            let mut one = vec![0; size as usize];
+            assert!(marlow_core::Source::read_at(&mut src, at, &mut one));
+            let mut one = crate::tools::Bytes(one);
+            let (start, end) = (all.book.chapters[i].start, all.book.chapters.get(i + 1).map_or(all.book.length(), |c| c.start));
+            let mut one = Player::new(crate::tools::open(&mut one).unwrap(), one).unwrap();
+            assert_eq!(one.book.length(), end - start, "{name}");
+            for k in 1..8 {
+                let to = (end - start) * k / 8;
+                all.seek(start + to);
+                one.seek(to);
+                all.render(&mut a);
+                one.render(&mut b);
+                worst = a.iter().zip(&b).fold(worst, |w, (x, y)| w.max((x - y).abs()));
+            }
+            // Over the edge, without a stop.
+            all.seek(end.saturating_sub(4000).max(start));
+            all.render(&mut a);
+            assert!(all.ended == (end == all.book.length()) && all.faults == 0, "{name}: {}", all.faults);
+        }
+        assert!(worst < 1e-4, "{worst}");
+        println!("    every part sounds as it does alone (at most {:.2} of 32768 off)", worst * 32768.0);
+    }
 }

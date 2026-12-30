@@ -1,7 +1,7 @@
 //! Marlow on a PC: the same app in a window, for trying things out.
 //! `marlow FOLDER` runs it. `marlow --tour FOLDER OUT` drives it through its
 //! screens and saves pictures. Anything else goes to the tools.
-use marlow_core::{draw, engine::*, feed::Feed, ui::*, web::Store, Host};
+use marlow_core::{draw, engine::*, feed::Feed, folder::DEEP, ui::*, web::Store, Host};
 use sdl2::{audio::*, event::Event, keyboard::Scancode as K, mouse::MouseButton, pixels::PixelFormatEnum, render::*, sys};
 use std::{
     io::Write,
@@ -20,14 +20,39 @@ struct Pc {
     /// Books opened, own files read, and their bytes: for `marlow shelf`.
     count: [std::sync::atomic::AtomicU64; 3],
 }
+impl Pc {
+    fn new(books: PathBuf, own: PathBuf) -> Pc {
+        Pc { books, own, start: Instant::now(), count: Default::default() }
+    }
+}
 impl Host for Pc {
     type File = Disk;
-    fn list(&self) -> Vec<String> {
-        std::fs::read_dir(&self.books).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect()
+    fn list(&self, folder: &str) -> Vec<String> {
+        let (mut out, mut left) = (vec![], vec![(String::new(), 0)]);
+        while let Some((dir, deep)) = left.pop() {
+            for e in std::fs::read_dir(self.books.join(format!("{folder}{dir}"))).into_iter().flatten().flatten() {
+                let Some(n) = e.file_name().into_string().ok().filter(|n| !n.starts_with('.')) else { continue };
+                if !e.path().is_dir() {
+                    out.push(format!("{dir}{n}"));
+                } else if deep < DEEP {
+                    left.push((format!("{dir}{n}/"), deep + 1));
+                }
+            }
+        }
+        out
+    }
+    fn size(&self, name: &str) -> Option<u64> {
+        std::fs::metadata(self.books.join(name)).ok().map(|m| m.len())
+    }
+    fn add(&self, name: &str, data: &[u8]) -> bool {
+        std::fs::OpenOptions::new().append(true).create(true).open(self.books.join(name)).and_then(|mut f| f.write_all(data)).is_ok()
+    }
+    fn rename_book(&self, from: &str, to: &str) -> bool {
+        std::fs::rename(self.books.join(from), self.books.join(to)).is_ok()
     }
     fn open(&self, name: &str) -> Option<Disk> {
         self.count[0].fetch_add(1, Relaxed);
-        std::fs::File::open(self.books.join(name)).ok().map(Disk)
+        Disk::open(&self.books, name)
     }
     fn load(&self, key: &str) -> Option<Vec<u8>> {
         let b = std::fs::read(self.own.join(key)).ok()?;
@@ -44,7 +69,8 @@ impl Host for Pc {
         std::fs::write(&side, b).and_then(|_| std::fs::rename(side, self.own.join(key))).is_ok()
     }
     fn delete_book(&self, name: &str) -> bool {
-        std::fs::remove_file(self.books.join(name)).is_ok()
+        let p = self.books.join(name);
+        if name.ends_with('/') { std::fs::remove_dir(p).is_ok() } else { std::fs::remove_file(p).is_ok() }
     }
     fn delete_own(&self, key: &str) {
         let _ = std::fs::remove_file(self.own.join(key));
@@ -111,8 +137,8 @@ fn threads(s: &Arc<Shared>, host: &Arc<Pc>) -> Vec<std::thread::JoinHandle<()>> 
             if s.web_on.load(Relaxed) {
                 if let Ok(l) = std::net::TcpListener::bind("0.0.0.0:18735") {
                     let _ = l.set_nonblocking(true);
-                    let b = h.books.clone();
-                    serve(s, h, &mut Web(l), || Box::new(Folder(b.clone())) as Box<dyn Store>);
+                    let host = Arc::new(Pc::new(h.books.clone(), h.own.clone()));
+                    serve(s, h, &mut Web(l), || Box::new(Folder(host.clone())) as Box<dyn Store>);
                 }
             }
         })),
@@ -178,11 +204,11 @@ fn main() {
         std::fs::create_dir_all(&own).unwrap();
         return drill::shelf(&Pc { books: PathBuf::from(&a[1]), own, start: Instant::now(), count: Default::default() });
     }
-    if let Some(seed) = match &a[..] { [c, _] if c == "drill" => Some(0), [c, _, n] if c == "monkey" => n.parse().ok(), _ => None } {
+    if let Some(seed) = match &a[..] { [c, _] if c == "drill" || c == "parts" => Some(0), [c, _, n] if c == "monkey" => n.parse().ok(), _ => None } {
         let own = std::env::temp_dir().join(format!("marlow-drill-{}", std::process::id()));
         std::fs::create_dir_all(&own).unwrap();
         let host = Pc { books: PathBuf::from(&a[1]), own: own.clone(), start: Instant::now(), count: Default::default() };
-        if a[0] == "drill" { drill::drill(&host) } else { drill::monkey(&host, seed) }
+        if a[0] == "drill" { drill::drill(&host) } else if a[0] == "parts" { drill::parts(&host) } else { drill::monkey(&host, seed) }
         std::fs::remove_dir_all(own).unwrap();
         return;
     }

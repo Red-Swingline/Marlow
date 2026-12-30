@@ -90,7 +90,13 @@ impl<S: Source> Player<S> {
             None => self.book.seek(from),
         };
         match to {
-            Some(c) => self.next = c,
+            Some(c) => {
+                self.next = c;
+                if let Some(x) = &self.book.mpeg {
+                    // Joined files may differ in this.
+                    self.dec = Decoder::Mp3(::mp3::Decoder::new(self.book.rate, x.channels(&c)));
+                }
+            }
             None => return self.ended = true,
         }
         let faults = self.faults;
@@ -113,8 +119,13 @@ impl<S: Source> Player<S> {
         let found = match &self.book.mpeg {
             Some(_) if self.next.packet >= self.book.packets => Step::End,
             Some(x) => {
-                self.next.packet += 1;
-                x.step(&mut self.ahead, &mut self.src, &mut self.next.at)
+                let was = x.channels(&self.next);
+                let s = x.next(&mut self.ahead, &mut self.src, &mut self.next);
+                let now = x.channels(&self.next);
+                if now != was {
+                    self.dec = Decoder::Mp3(::mp3::Decoder::new(self.book.rate, now));
+                }
+                s
             }
             None => self.book.next(&mut self.next).map_or(Step::End, |(at, size)| Step::Frame(at, size)),
         };

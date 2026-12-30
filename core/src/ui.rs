@@ -1300,7 +1300,8 @@ impl App {
             c.text(Face::Bold, 26.0, x, y, LAMP, &l);
             y += 34.0;
         }
-        let mut say = format!("{}, {}\n\nThis deletes the file from the SD card. It can't be undone.\nYour place is kept, in case you add the same file again.", card.kind(), bytes(card.size));
+        let (what, same) = if card.name.ends_with('/') { ("all its MP3s", "folder") } else { ("the file", "file") };
+        let mut say = format!("{}, {}\n\nThis deletes {what} from the SD card. It can't be undone.\nYour place is kept, in case you add the same {same} again.", card.kind(), bytes(card.size));
         if let Some(kind) = twin {
             say += &format!("\nYour {kind} copy stays.");
         }

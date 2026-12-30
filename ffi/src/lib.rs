@@ -10,7 +10,8 @@ use marlow_core::{
     draw::{Batch, Vertex},
     engine::*,
     feed::Feed,
-    m4b::{Book, Error},
+    folder::DEEP,
+    shelf,
     ui::{App, Input},
     web::{Conn, Store},
     Host, Source,
@@ -32,7 +33,8 @@ extern "C" {
     fn hw_open(path: *const c_char, how: c_int) -> c_int;
     fn hw_size(path: *const c_char) -> i64;
     fn hw_free() -> u64;
-    fn hw_list(each: extern "C" fn(*mut c_void, *const c_char), to: *mut c_void);
+    fn hw_list(path: *const c_char, each: extern "C" fn(*mut c_void, *const c_char, bool), to: *mut c_void);
+    fn rmdir(path: *const c_char) -> c_int;
     fn hw_micros() -> u64;
     fn hw_random() -> u64;
     fn hw_rest(ms: c_int);
@@ -110,20 +112,44 @@ impl Source for File {
         }
         true
     }
+    fn other(&self, name: &str) -> Option<File> {
+        File::open(&path(BOOKS, name), READ)
+    }
 }
 
 struct Switch;
 impl Host for Switch {
     type File = File;
-    fn list(&self) -> Vec<String> {
-        extern "C" fn each(to: *mut c_void, name: *const c_char) {
+    fn list(&self, folder: &str) -> Vec<String> {
+        type Found = Vec<(String, bool)>;
+        extern "C" fn each(to: *mut c_void, name: *const c_char, folder: bool) {
             // SAFETY: `to` is the Vec below, and C passes a valid string.
-            let (v, s) = unsafe { (&mut *to.cast::<Vec<String>>(), CStr::from_ptr(name)) };
-            v.extend(s.to_str().ok().map(String::from));
+            let (v, s) = unsafe { (&mut *to.cast::<Found>(), CStr::from_ptr(name)) };
+            v.extend(s.to_str().ok().filter(|s| !s.starts_with('.')).map(|s| (s.into(), folder)));
         }
-        let mut v: Vec<String> = vec![];
-        unsafe { hw_list(each, (&mut v as *mut Vec<String>).cast()) };
-        v
+        let (mut out, mut left) = (vec![], vec![(String::new(), 0)]);
+        while let Some((dir, deep)) = left.pop() {
+            let mut v: Found = vec![];
+            unsafe { hw_list(path(BOOKS, &format!("{folder}{dir}")).as_ptr(), each, (&mut v as *mut Found).cast()) };
+            for (n, is_folder) in v {
+                if !is_folder {
+                    out.push(format!("{dir}{n}"));
+                } else if deep < DEEP {
+                    left.push((format!("{dir}{n}/"), deep + 1));
+                }
+            }
+        }
+        out
+    }
+    fn size(&self, name: &str) -> Option<u64> {
+        u64::try_from(unsafe { hw_size(path(BOOKS, name).as_ptr()) }).ok()
+    }
+    fn add(&self, name: &str, data: &[u8]) -> bool {
+        File::open(&path(BOOKS, name), ADD).is_some_and(|f| f.put(data))
+    }
+    fn rename_book(&self, from: &str, to: &str) -> bool {
+        // SAFETY: valid paths.
+        unsafe { rename(path(BOOKS, from).as_ptr(), path(BOOKS, to).as_ptr()) == 0 }
     }
     fn open(&self, name: &str) -> Option<File> {
         File::open(&path(BOOKS, name), READ)
@@ -145,8 +171,9 @@ impl Host for Switch {
         }
     }
     fn delete_book(&self, name: &str) -> bool {
+        let p = path(BOOKS, name.trim_end_matches('/'));
         // SAFETY: a valid path.
-        unsafe { remove(path(BOOKS, name).as_ptr()) == 0 }
+        unsafe { if name.ends_with('/') { rmdir(p.as_ptr()) == 0 } else { remove(p.as_ptr()) == 0 } }
     }
     fn delete_own(&self, key: &str) {
         unsafe { remove(path(OWN, key).as_ptr()) };
@@ -186,17 +213,7 @@ impl Store for Card {
         File::open(&path(BOOKS, name), ADD).is_some_and(|f| f.put(data))
     }
     fn finish(&mut self, part: &str, name: &str) -> Result<(), &'static str> {
-        let part = path(BOOKS, part);
-        let book = File::open(&part, READ).map(|mut f| Book::open(&mut f).map(|_| ()));
-        // An MP3 may still need to be read through; the library does that.
-        if let Some(Err(e)) = book.filter(|b| !matches!(b, Err(Error::NeedsScan))) {
-            unsafe { remove(part.as_ptr()) };
-            return Err(if e == Error::Locked { "This book is copy-protected, so Marlow can't play it." } else { "This isn't an audiobook Marlow can play." });
-        }
-        if unsafe { rename(part.as_ptr(), path(BOOKS, name).as_ptr()) } != 0 {
-            return Err("Couldn't save it to the SD card.");
-        }
-        Ok(())
+        shelf::accept(&Switch, part, name)
     }
 }
 

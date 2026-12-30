@@ -12,13 +12,17 @@ almost entirely in Rust.
 ## What it does
 
 - Plays M4B and M4A (AAC-LC, mono or stereo), with chapters and covers
-- Plays MP3s too, one file per book, with chapters and covers if the file has them.
-  An MP3 with a varying bitrate is read through once before it appears.
+- Plays MP3s too, with chapters and covers if the file has them. An MP3 with a
+  varying bitrate is read through once before it appears.
+- Takes a folder of MP3s as one book, with a chapter for each file. Folders
+  called CD1, Disc 2 and so on are parts of the book they are in.
+- Plays such a book from a zip as well, without unpacking it to a folder
 - Remembers your place in every book
 - The progress bar is the drive home: a post for each chapter, and the house at
   the end of the book
 - Add books over Wi-Fi: scan the code with your phone, or use any browser. A
-  dropped upload carries on where it left off.
+  dropped upload carries on where it left off. A folder of MP3s is sent as one
+  book.
 - Finds narrators, series and descriptions in Audible's catalog. If it finds
   nothing, search yourself or type an Audible ID.
 - Speed from 0.5 to 3 times without changing the voice's pitch

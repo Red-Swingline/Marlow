@@ -2,11 +2,19 @@
 //! ffmpeg's, packet by packet. `jump` checks that starting anywhere gives the
 //! same sound as playing up to there. `break` opens damaged copies.
 //! `serve FOLDER` runs the upload page on port 18734 with PIN 123456.
-use marlow_core::{m4b::{Book, Error}, mpeg, player::Player, web::*, Source};
+use marlow_core::{m4b::{Book, Error}, mpeg, player::Player, shelf, web::*, Host, Source};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
-pub struct Disk(pub std::fs::File);
+/// A file, and the folder it was found through.
+pub struct Disk(std::fs::File, PathBuf);
+impl Disk {
+    pub fn open(books: &Path, name: &str) -> Option<Disk> {
+        std::fs::File::open(books.join(name)).ok().map(|f| Disk(f, books.into()))
+    }
+}
 impl Source for Disk {
     fn len(&mut self) -> u64 {
         self.0.metadata().map_or(0, |m| m.len())
@@ -14,10 +22,13 @@ impl Source for Disk {
     fn read_at(&mut self, at: u64, buf: &mut [u8]) -> bool {
         self.0.seek(SeekFrom::Start(at)).is_ok() && self.0.read_exact(buf).is_ok()
     }
+    fn other(&self, name: &str) -> Option<Disk> {
+        Disk::open(&self.1, name)
+    }
 }
 
 /// Opens any book, going through it first if it needs that.
-fn open(src: &mut dyn Source) -> Result<Book, Error> {
+pub fn open(src: &mut dyn Source) -> Result<Book, Error> {
     match Book::open(src) {
         Err(Error::NeedsScan) => {
             let b = mpeg::scan(src, &mut || true).ok_or(Error::NoSound)?;
@@ -28,7 +39,7 @@ fn open(src: &mut dyn Source) -> Result<Book, Error> {
 }
 
 fn jump(path: &str) {
-    let file = || Disk(std::fs::File::open(path).unwrap());
+    let file = || Disk::open(Path::new(""), path).unwrap();
     let mut a = Player::new(open(&mut file()).unwrap(), file()).unwrap();
     let mut b = Player::new(open(&mut file()).unwrap(), file()).unwrap();
     let (mut x, mut y) = (vec![0f32; 9600], vec![0f32; 9600]);
@@ -67,7 +78,7 @@ fn jump(path: &str) {
     println!("  300 jumps: sound differs by at most {worst} of 32768, {same} when done twice, slowest {:.1} ms", slow * 1e3);
 }
 
-struct Bytes(Vec<u8>);
+pub struct Bytes(pub Vec<u8>);
 impl Source for Bytes {
     fn len(&mut self) -> u64 { self.0.len() as u64 }
     fn read_at(&mut self, at: u64, buf: &mut [u8]) -> bool {
@@ -133,29 +144,25 @@ impl Conn for Tcp {
     fn read(&mut self, b: &mut [u8]) -> usize { self.0.read(b).unwrap_or(0) }
     fn write(&mut self, b: &[u8]) -> bool { self.0.write_all(b).is_ok() }
 }
-pub struct Folder(pub std::path::PathBuf);
+pub struct Folder(pub Arc<crate::Pc>);
 impl Store for Folder {
-    fn size(&mut self, n: &str) -> Option<u64> { std::fs::metadata(self.0.join(n)).ok().map(|m| m.len()) }
+    fn size(&mut self, n: &str) -> Option<u64> { self.0.size(n) }
     fn free(&mut self) -> u64 { 1 << 40 }
     fn append(&mut self, n: &str, d: &[u8]) -> bool {
-        std::fs::OpenOptions::new().append(true).create(true).open(self.0.join(n)).and_then(|mut f| f.write_all(d)).is_ok()
+        self.0.add(n, d)
     }
     fn finish(&mut self, p: &str, n: &str) -> Result<(), &'static str> {
-        let from = self.0.join(p);
-        if open(&mut Disk(std::fs::File::open(&from).unwrap())).is_err() {
-            let _ = std::fs::remove_file(from);
-            return Err("This isn't an audiobook we can play.");
-        }
-        std::fs::rename(from, self.0.join(n)).map_err(|_| "Couldn't save it.")
+        shelf::accept(&*self.0, p, n)
     }
 }
 fn serve(folder: &str) {
     let l = std::net::TcpListener::bind("127.0.0.1:18734").unwrap();
     let mut s = Server::new("123456".into());
     let mut buf = vec![0; 1 << 20];
+    let host = Arc::new(crate::Pc::new(folder.into(), std::env::temp_dir()));
     for c in l.incoming().flatten() {
         let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-        s.handle(&mut Tcp(c), &mut Folder(folder.into()), &mut buf);
+        s.handle(&mut Tcp(c), &mut Folder(host.clone()), &mut buf);
     }
 }
 
@@ -167,7 +174,7 @@ pub fn run(a: Vec<String>) {
         "break" => return smash(path),
         _ => {}
     }
-    let mut src = Disk(std::fs::File::open(path).unwrap());
+    let mut src = Disk::open(Path::new(""), path).unwrap();
     let t = Instant::now();
     let book = open(&mut src).unwrap();
     println!("  narrator {:?}, series {:?}, ID {:?}, year {:?}, about {} letters, {} Hz, frames of {}{}", book.narrator, book.series, book.asin, book.year, book.about.len(), book.rate, book.frame, if Book::open(&mut src).is_err() { ", needed a scan" } else { "" });
@@ -192,12 +199,12 @@ pub fn run(a: Vec<String>) {
     let mut mp3 = mp3::Decoder::new(book.rate, ch);
     let mut ahead = mpeg::Ahead::new(1 << 20);
     let mut c = book.seek(0).unwrap_or_default();
-    let mut place = book.mpeg.as_ref().map_or(0, |x| x.start());
+    let mut place = book.mpeg.as_ref().map_or(Default::default(), |x| x.start());
     let mut left = book.packets;
     let mut next = |src: &mut Disk| match &book.mpeg {
         Some(x) => {
             left = left.checked_sub(1)?;
-            match x.step(&mut ahead, src, &mut place) { mpeg::Step::Frame(at, n) => Some((at, n)), _ => None }
+            match x.next(&mut ahead, src, &mut place) { mpeg::Step::Frame(at, n) => Some((at, n)), _ => None }
         }
         None => book.next(&mut c),
     };

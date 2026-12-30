@@ -20,6 +20,14 @@ pub enum Error {
     NoSound,
     /// An MP3 that needs an index; see mpeg::scan.
     NeedsScan,
+    /// A squeezed zip; see folder::unpack.
+    Packed,
+    /// A zip with several books in it.
+    Several,
+    /// MP3s that can't be joined.
+    Mixed,
+    /// The card is full.
+    NoRoom,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -54,6 +62,10 @@ struct Track {
 #[derive(Default)]
 pub struct Book {
     pub title: String,
+    /// What the parts of a joined book have in common.
+    pub album: String,
+    /// Which disc and track this is, if the file says.
+    pub track: Option<(u32, u32)>,
     pub author: String,
     pub narrator: String,
     pub about: String,
@@ -80,7 +92,8 @@ pub struct Book {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Cursor {
     pub packet: usize,
-    chunk: usize,
+    /// For an MP3, which of the joined files.
+    pub(crate) chunk: usize,
     run: usize,
     /// Packets left in this chunk.
     left: usize,
