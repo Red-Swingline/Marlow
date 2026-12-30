@@ -13,6 +13,7 @@ pub mod order;
 pub mod player;
 pub mod shelf;
 pub mod folder;
+pub mod headset;
 pub mod stretch;
 #[cfg(test)]
 mod tests;

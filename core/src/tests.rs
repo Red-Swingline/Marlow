@@ -720,3 +720,27 @@ fn deleting_a_folder_leaves_what_is_not_the_book() {
         assert_eq!(d.list(""), if extra.is_some() { vec!["b/cover.jpg", "b/notes.txt", "other.mp3"] } else { vec!["other.mp3"] });
     }
 }
+
+#[test]
+fn headphone_buttons_are_each_heard_once() {
+    use crate::headset::{Headset, Press::*};
+    let mut h = Headset::default();
+    let mut look = |l: &[[u64; 2]]| { let mut v = vec![]; h.look(l, |p| v.push(p)); v };
+    // Pressed before the start, and still there: not ours.
+    assert_eq!(look(&[[1, 0], [0, 1]]), []);
+    assert_eq!(look(&[[1, 0], [0, 1]]), []);
+    assert_eq!(look(&[[2, 1], [1, 0], [0, 1]]), [Toggle]);
+    assert_eq!(look(&[[3, 0], [2, 1], [1, 0], [0, 1]]), []);
+    // Several at once, as after a slow moment, in the order they came.
+    assert_eq!(look(&[[9, 0], [8, 0x40], [7, 0], [6, 0x20], [5, 0], [4, 4], [3, 0]]), [Toggle, Next, Back]);
+    // The list is emptied, or starts from nothing, when headphones go and come.
+    assert_eq!(look(&[]), []);
+    assert_eq!(look(&[[0, 1]]), [Toggle]);
+    assert_eq!(look(&[[0, 1]]), []);
+    // Empty at the start: the very first press counts.
+    let mut h = Headset::default();
+    h.look(&[], |_| panic!());
+    let mut n = 0;
+    h.look(&[[1, 0], [0, 1]], |_| n += 1);
+    assert_eq!(n, 1);
+}

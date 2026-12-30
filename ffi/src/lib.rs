@@ -399,6 +399,13 @@ pub unsafe extern "C" fn marlow_typed(m: *mut Marlow, words: *const c_char) {
 }
 
 /// # Safety
+/// Main thread only; `list` holds `n` pairs.
+#[no_mangle]
+pub unsafe extern "C" fn marlow_headset(m: *mut Marlow, list: *const [u64; 2], n: usize) {
+    (*m).app.headset(&(*m).shared, core::slice::from_raw_parts(list, n));
+}
+
+/// # Safety
 /// Main thread only.
 #[no_mangle]
 pub unsafe extern "C" fn marlow_wake(m: *mut Marlow) {

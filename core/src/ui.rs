@@ -1,6 +1,7 @@
 //! The screens. Everything is drawn from scratch each frame; what can be
 //! touched is noted down while drawing.
 use crate::{
+    headset::{Headset, Press},
     draw::*,
     engine::*,
     meta::{self, Found},
@@ -116,6 +117,7 @@ pub struct App {
     scroll: f32,
     open: String,
     paused_at: u64,
+    headset: Headset,
     note: Option<(String, u64)>,
     // Lists on the other screens
     pick: usize,
@@ -196,6 +198,7 @@ impl App {
             scroll: 0.0,
             open: String::new(),
             paused_at: 0,
+            headset: Headset::default(),
             note: None,
             pick: 0,
             lines: 0,
@@ -355,6 +358,23 @@ impl App {
     }
     fn way_back(&self) -> Option<u64> {
         self.back.filter(|b| self.now - b.1 < BACK).map(|b| b.0)
+    }
+
+    /// The list of button changes from Bluetooth headphones; see headset.rs.
+    /// It works on any screen and doesn't wake a dark one.
+    pub fn headset(&mut self, s: &Shared, list: &[[u64; 2]]) {
+        let mut all = Vec::new();
+        self.headset.look(list, |p| all.push(p));
+        for p in all {
+            if s.now().is_none() {
+                continue;
+            }
+            match p {
+                Press::Toggle => self.toggle(s),
+                Press::Next => s.nudge(30),
+                Press::Back => s.nudge(-30),
+            }
+        }
     }
 
     fn toggle(&mut self, s: &Shared) {

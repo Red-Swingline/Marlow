@@ -30,7 +30,7 @@ almost entirely in Rust.
 - Keeps playing with the screen off
 - Sorts your books by recent, title, author or series, and searches them
 - Deletes books you've finished with, after asking
-- Buttons or touch
+- Buttons or touch, and the buttons on Bluetooth headphones (see below)
 
 ![The library](docs/library.png)
 
@@ -89,6 +89,20 @@ server runs only while the Add books screen is open, needs the PIN shown there,
 and can only add books to the audiobook folder.
 
 If you start the homebrew menu from the Album, pressing HOME closes Marlow.
+
+### Buttons on Bluetooth headphones
+
+Play or pause works on any screen, also with the screen off; next and previous
+go 30 seconds. The Switch ignores these buttons unless a system setting is on.
+With Atmosphere, put this in `/atmosphere/config/system_settings.ini` on the SD
+card and restart:
+
+```ini
+[bluetooth_debug]
+is_av_rc_tg = u8!0x1
+```
+
+It applies to the whole Switch. Take it out again to undo it.
 
 ## Building
 

@@ -20,7 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "0.1.0, test 9"
+#define VERSION "0.1.0, test 13"
 #define BOOKS "sdmc:/audiobooks"
 
 typedef struct Marlow Marlow;
@@ -52,6 +52,7 @@ extern void marlow_font(Marlow *, const u8 *, size_t);
 extern void marlow_frame(Marlow *, const Input *, View *);
 extern void marlow_typed(Marlow *, const char *);
 extern void marlow_wake(Marlow *);
+extern void marlow_headset(Marlow *, const u64 (*)[2], size_t);
 extern void marlow_sound(Marlow *, s16 *, size_t);
 extern void marlow_work(Marlow *, u32);
 extern void marlow_stop(Marlow *);
@@ -289,6 +290,29 @@ static void sound_thread(void *arg) {
         }
     }
 }
+// Buttons on Bluetooth headphones; core/src/headset.rs makes sense of them.
+// The system only takes them if a setting that is off by default is on.
+static bool headset_begin(void) {
+    u8 on = 0;
+    u64 size = 0;
+    Result r = setsysInitialize();
+    if (R_SUCCEEDED(r)) {
+        r = setsysGetSettingsItemValue("bluetooth_debug", "is_av_rc_tg", &on, sizeof on, &size);
+        setsysExit();
+    }
+    Result q = hosversionAtLeast(12, 0, 0) ? btdrvInitialize() : 1;
+    note("headphone buttons: setting %x, %d; driver %x", r, on, q);
+    return R_SUCCEEDED(q);
+}
+static void headset(void) {
+    static BtdrvAudioControlButtonState list[15];
+    static u64 pairs[15][2];
+    s32 n = 0;
+    if (R_FAILED(btdrvGetAudioControlInputState(list, 15, &n)) || n < 0) return;
+    if (n > 15) n = 15;
+    memcpy(pairs, list, sizeof pairs);
+    marlow_headset(app, pairs, n);
+}
 static void work_thread(void *which) { marlow_work(app, (u32)(uintptr_t)which); }
 
 static bool begin(Thread *t, ThreadFunc f, void *arg, size_t stack, int priority, int core) {
@@ -478,8 +502,8 @@ int main(int argc, char **argv) {
     // Beside the sound thread, which may interrupt it at any time.
     run[4] = begin(&t[4], work_thread, (void *)3, 0x80000, 0x28, 1);
 
-    bool awake = false;
-    u64 looked = 0;
+    bool awake = false, have_headset = headset_begin();
+    u64 looked = 0, heard = 0;
     Input in = {.battery = -1};
     for (bool on = true; on;) {
         SDL_Event e;
@@ -501,6 +525,11 @@ int main(int argc, char **argv) {
             PsmChargerType c = 0;
             if (have_psm && R_SUCCEEDED(psmGetBatteryChargePercentage(&percent))) in.battery = percent;
             if (have_psm && R_SUCCEEDED(psmGetChargerType(&c))) in.charging = c != 0;
+        }
+
+        if (have_headset && now - heard > 45000) {
+            heard = now;
+            headset();
         }
 
         View v;
@@ -536,6 +565,7 @@ int main(int argc, char **argv) {
     appletUnhook(&hook);
     if (have_lbl) lblExit();
     if (have_pl) plExit();
+    if (have_headset) btdrvExit();
     if (have_psm) psmExit();
     if (have_curl) curl_global_cleanup();
     if (have_ip) nifmExit();
