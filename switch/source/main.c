@@ -20,7 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "0.1.0, test 17"
+#define VERSION "0.1.0"
 #define BOOKS "sdmc:/audiobooks"
 
 typedef struct Marlow Marlow;
@@ -43,13 +43,10 @@ typedef struct {
     const Patch *patches;
     u32 patch_count, dark, quit, calm, busy;
     const char *ask_title, *ask_words;
-    const char *book;
-    u32 at, playing;
 } View;
 _Static_assert(sizeof(SDL_Vertex) == 20, "vertex layout must match Rust's");
 
 extern Marlow *marlow_new(void);
-extern u32 marlow_dry(Marlow *, u32 *);
 extern void marlow_font(Marlow *, const u8 *, size_t);
 extern void marlow_frame(Marlow *, const Input *, View *);
 extern void marlow_typed(Marlow *, const char *);
@@ -269,8 +266,6 @@ ssize_t hw_fetch(const char *url, u8 *buf, size_t max, char *why, size_t why_max
 
 #define BUFFERS 6
 #define FRAMES 2048 // 43 ms each
-static atomic_uint gaps; // times the sound ran dry while a book played
-static atomic_bool playing;
 static s16 sound[BUFFERS][FRAMES * 2] __attribute__((aligned(0x1000)));
 
 static void sound_thread(void *arg) {
@@ -285,8 +280,6 @@ static void sound_thread(void *arg) {
         AudioOutBuffer *done = NULL;
         u32 n = 0;
         if (R_FAILED(audoutWaitPlayFinish(&done, &n, 200000000ull))) continue;
-        u32 queued = 1;
-        if (R_SUCCEEDED(audoutGetAudioOutBufferCount(&queued)) && queued == 0 && atomic_load(&playing)) atomic_fetch_add(&gaps, 1);
         while (done && n) {
             marlow_sound(app, done->buffer, FRAMES);
             armDCacheFlush(done->buffer, sizeof sound[0]);
@@ -386,42 +379,6 @@ static void draw(const View *v) {
         SDL_RenderGeometry(renderer, t, v->vertices, (int)v->vertex_count, v->indices + b->first, (int)b->count);
     }
     SDL_RenderPresent(renderer);
-}
-
-// TEMPORARY, for test builds: battery.log gets a line when playing starts or
-// stops, when the charger or screen changes, and each minute between.
-static void track(const View *v, bool psm, bool charging) {
-    static bool was_playing, was_charging, was_dark, begun;
-    static u64 last;
-    static double from;
-    static time_t since;
-    bool now_playing = v->playing && v->book[0], is_dark = v->dark;
-    atomic_store(&playing, now_playing);
-    const char *what = NULL;
-    if (now_playing != was_playing) what = now_playing ? "start" : "stop";
-    else if (now_playing && charging != was_charging) what = charging ? "plugged" : "unplugged";
-    else if (now_playing && is_dark != was_dark) what = is_dark ? "dark" : "light";
-    else if (now_playing && hw_micros() - last > 60000000) what = "minute";
-    if (!what) return;
-    double left = -1;
-    if (!psm || R_FAILED(psmGetRawBatteryChargePercentage(&left))) left = -1;
-    time_t t = time(NULL);
-    if (now_playing && (!was_playing || charging != was_charging)) { since = t; from = left; }
-    was_playing = now_playing;
-    was_charging = charging;
-    was_dark = is_dark;
-    last = hw_micros();
-    FILE *f = fopen("sdmc:/switch/marlow/battery.log", "a");
-    if (!f) return;
-    if (!begun) fprintf(f, "# Marlow " VERSION "\n# clock\twhat\tbattery\tpower\tscreen\tminutes\tused\tgaps\tdry\tleast ms\tplace\tbook\n");
-    begun = true;
-    char day[32] = "?";
-    struct tm *l = localtime(&t);
-    if (l) strftime(day, sizeof day, "%Y-%m-%d %H:%M:%S", l);
-    u32 least, dry = marlow_dry(app, &least);
-    fprintf(f, "%s\t%s\t%.2f\t%s\t%s\t%.1f\t%.2f\t%u\t%u\t%d\t%u:%02u:%02u\t%s\n", day, what, left, charging ? "charger" : "battery", is_dark ? "off" : "on",
-            (double)(t - since) / 60, from - left, atomic_load(&gaps), dry, (int)least, v->at / 3600, v->at / 60 % 60, v->at % 60, v->book);
-    fclose(f);
 }
 
 static void ask(const View *v) {
@@ -566,7 +523,6 @@ int main(int argc, char **argv) {
             appletSetMediaPlaybackState(awake); // no dimming or sleeping meanwhile
         }
         light(!v.dark);
-        track(&v, have_psm, in.charging);
         if (v.ask_title) {
             ask(&v);
             continue;

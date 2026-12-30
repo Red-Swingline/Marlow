@@ -7,7 +7,11 @@ almost entirely in Rust.
 
 ![The player: a car drives a night road past a post for each chapter, toward a lit house](docs/player.png)
 
-> **Early days.** This is a test build. Expect rough edges.
+**[Download](https://github.com/Red-Swingline/Marlow/releases/latest)**: put
+`marlow.nro` in `/switch/` on the SD card. You need a Switch that runs homebrew.
+
+> **First release.** It has been tested on one Switch so far. If something goes
+> wrong, please [open an issue](https://github.com/Red-Swingline/Marlow/issues).
 
 ## What it does
 
@@ -61,10 +65,10 @@ reach Nintendo's servers doesn't set its own clock, and secure connections fail
 when the date is wrong. The Add books screen shows what went wrong, and
 `/switch/marlow/internet.log` on the SD card has the details.
 
-## Trying it
+## Using it
 
-Build it (below), put `marlow.nro` in `/switch/` on the SD card, and start it
-from the homebrew menu. Books live in `/audiobooks/`.
+Start it from the homebrew menu. Add books over Wi-Fi, or copy them to
+`/audiobooks/` on the SD card.
 
 The buttons are shown along the bottom of each screen, and can be tapped. In the
 player:

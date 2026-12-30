@@ -298,8 +298,6 @@ pub struct Marlow {
     deck: Deck,
     title: CString,
     words: CString,
-    /// For the battery log.
-    book: CString,
     patches: Vec<PatchView>,
 }
 
@@ -342,10 +340,6 @@ pub struct View {
     busy: u32,
     ask_title: *const c_char,
     ask_words: *const c_char,
-    // For the battery log.
-    book: *const c_char,
-    at: u32,
-    playing: u32,
 }
 
 // The main thread uses `app`, `title`, `words` and `patches`; the sound thread
@@ -357,7 +351,7 @@ pub extern "C" fn marlow_new() -> *mut Marlow {
     NAP.call_once(|| || unsafe { hw_nap() });
     let shared = Shared::new();
     let app = App::new(&Switch, &shared);
-    Box::into_raw(Box::new(Marlow { shared, app, deck: Deck::default(), title: CString::default(), words: CString::default(), book: CString::default(), patches: vec![] }))
+    Box::into_raw(Box::new(Marlow { shared, app, deck: Deck::default(), title: CString::default(), words: CString::default(), patches: vec![] }))
 }
 
 /// Adds one of the system's fonts, for letters ours don't have.
@@ -392,13 +386,6 @@ pub unsafe extern "C" fn marlow_frame(m: *mut Marlow, i: &InputView, out: &mut V
         (*m).title = CString::new(t).unwrap_or_default();
         (*m).words = CString::new(w).unwrap_or_default();
     });
-    let mut at = 0;
-    if let Some(now) = shared.now() {
-        at = (shared.at.load(Relaxed) / now.rate.max(1) as u64) as u32;
-        if (*m).book.to_bytes() != now.name.as_bytes() {
-            (*m).book = CString::new(&now.name[..]).unwrap_or_default();
-        }
-    }
     let c = &app.canvas;
     let patches = &mut (*m).patches;
     patches.clear();
@@ -417,9 +404,6 @@ pub unsafe extern "C" fn marlow_frame(m: *mut Marlow, i: &InputView, out: &mut V
         busy: app.busy(shared) as u32,
         ask_title: if ask.is_some() { (*m).title.as_ptr() } else { core::ptr::null() },
         ask_words: (*m).words.as_ptr(),
-        book: (*m).book.as_ptr(),
-        at,
-        playing: shared.play.load(Relaxed) as u32,
     };
 }
 
@@ -451,16 +435,6 @@ pub unsafe extern "C" fn marlow_wake(m: *mut Marlow) {
 #[no_mangle]
 pub unsafe extern "C" fn marlow_sound(m: *mut Marlow, out: *mut i16, frames: usize) {
     (*m).deck.fill(&(*m).shared, core::slice::from_raw_parts_mut(out, frames * 2));
-}
-
-/// For the battery log: times the sound had to wait, and the least that was
-/// ready since the last call, in ms.
-/// # Safety
-/// Any thread.
-#[no_mangle]
-pub unsafe extern "C" fn marlow_dry(m: *mut Marlow, least: &mut u32) -> u32 {
-    *least = (*m).shared.least.swap(u32::MAX, Relaxed);
-    (*m).shared.dry.load(Relaxed)
 }
 
 /// The other threads: 0 the librarian, 1 the finder, 2 uploads, 3 the feeder.
