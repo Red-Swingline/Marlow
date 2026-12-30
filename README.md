@@ -39,6 +39,14 @@ almost entirely in Rust.
 
 ![The library](docs/library.png)
 
+| | |
+|---|---|
+| ![Books in their series](docs/series.png) | ![The end of a book, and a countdown to the next in the series](docs/next.png) |
+| ![Bookmarks](docs/bookmarks.png) | ![Options](docs/options.png) |
+
+The books in these pictures are public-domain classics. Their covers were drawn
+for the pictures.
+
 ## What it won't do
 
 Marlow only plays books without copy protection, and has no tools for removing
