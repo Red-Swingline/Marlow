@@ -348,6 +348,16 @@ impl Canvas {
     }
 
     /// `s`, cut with "…" if it is wider than `room`.
+    /// Whether our own font has this letter.
+    #[cfg(test)]
+    pub fn has(&self, face: Face, c: char) -> bool {
+        self.faces[face as usize].glyph_id(c).0 != 0
+    }
+    /// The size to write this at so it isn't wider than `room`.
+    pub fn fit(&self, face: Face, size: f32, s: &str, room: f32) -> f32 {
+        let w = self.width(face, size, s);
+        if w <= room { size } else { libm::floorf(size * room / w) }
+    }
     pub fn clip(&self, face: Face, size: f32, s: &str, room: f32) -> String {
         if self.width(face, size, s) <= room {
             return s.into();

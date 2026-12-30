@@ -6,8 +6,9 @@ use crate::{
     engine::*,
     meta::{self, Found},
     options::{self, Mark, Options, END, NIGHTS},
-    order::{self, By, Shelves, HEAD, ROW},
+    order::{self, By, Shelves, HEAD, NO_AUTHOR, NO_SERIES, ROW},
     shelf::{self, Card, Looked, Place, COVER},
+    tongue::{Tongue, NAMES},
     Host,
 };
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
@@ -124,6 +125,7 @@ enum Row {
     To,
     Next,
     Headset,
+    Language,
     About,
 }
 
@@ -166,6 +168,9 @@ pub struct App {
     paused_at: u64,
     headset: Headset,
     options: Options,
+    /// The Switch's language, and the one on the screen.
+    system: Tongue,
+    tongue: Tongue,
     marks: Vec<Mark>,
     /// The chapters screen shows the bookmarks.
     marked: bool,
@@ -224,14 +229,17 @@ fn long(seconds: u64) -> String {
     }
 }
 /// A choice of the night timer.
-fn night(minutes: u32) -> String {
-    if minutes == END { "end of chapter".into() } else { format!("{minutes} min") }
+fn night(l: Tongue, minutes: u32) -> String {
+    if minutes == END { l.say("end of chapter").into() } else { format!("{minutes} min") }
 }
-fn hour(h: u32) -> String {
+fn hour(l: Tongue, h: u32) -> String {
+    if l != Tongue::default() {
+        return format!("{h}:00");
+    }
     format!("{} {}", (h + 11) % 12 + 1, if h < 12 { "AM" } else { "PM" })
 }
-fn bytes(n: u64) -> String {
-    if n >= 1_000_000_000 { format!("{:.1} GB", n as f64 / 1e9) } else { format!("{} MB", (n / 1_000_000).max(1)) }
+fn bytes(l: Tongue, n: u64) -> String {
+    if n >= 1_000_000_000 { l.number(format!("{:.1} {}", n as f64 / 1e9, l.say("GB"))) } else { format!("{} {}", (n / 1_000_000).max(1), l.say("MB")) }
 }
 /// The same book as another kind of file.
 fn twins(a: &Card, b: &Card) -> bool {
@@ -253,6 +261,10 @@ impl App {
     pub fn new(host: &impl Host, s: &Shared) -> Self {
         let places = shelf::load_places(host);
         s.online.store(host.load("offline").is_none_or(|b| b.is_empty()), Relaxed);
+        let options = Options::load(host);
+        let system = Tongue::from_code(&host.language());
+        let tongue = options.tongue(system);
+        s.tongue.store(tongue.0, Relaxed);
         App {
             canvas: Canvas::default(),
             screen: Screen::Library,
@@ -272,7 +284,9 @@ impl App {
             open: String::new(),
             paused_at: 0,
             headset: Headset::default(),
-            options: Options::load(host),
+            options,
+            system,
+            tongue,
             marks: shelf::load_whole(host, options::MARKS, options::read_marks),
             marked: false,
             finished: None,
@@ -404,7 +418,7 @@ impl App {
     fn start(&mut self, s: &Shared, name: &str) {
         let Some(card) = self.card(name).cloned() else { return };
         if let Some(why) = card.problem {
-            self.note = Some((format!("{why}."), self.now));
+            self.note = Some((format!("{}.", self.tongue.say(why)), self.now));
             return;
         }
         if self.open != name || s.ended.load(Relaxed) {
@@ -472,7 +486,7 @@ impl App {
         if here {
             self.go(Screen::Done);
         } else {
-            self.note = Some((format!("Finished: {}", card.title), self.now));
+            self.note = Some((self.tongue.fill("Finished: {0}", &[&card.title]), self.now));
         }
     }
     fn after(&self) -> Vec<After> {
@@ -509,7 +523,7 @@ impl App {
         } else if !self.night_off && s.play.load(Relaxed) && s.sleep.load(Relaxed) == NO_TIMER {
             let m = self.options.night;
             s.sleep.store(if m == END { CHAPTER_END } else { m as i64 * 60 * 48_000 }, Relaxed);
-            self.note = Some((format!("Good night. Sleep timer: {}.", night(m)), self.now));
+            self.note = Some((self.tongue.fill("Good night. Sleep timer: {0}.", &[&night(self.tongue, m)]), self.now));
         }
     }
 
@@ -521,7 +535,7 @@ impl App {
             self.marks.push(Mark { name: now.name.clone(), at });
             self.save_marks(s);
         }
-        self.note = Some((format!("Bookmark at {t}"), self.now));
+        self.note = Some((self.tongue.fill("Bookmark at {0}", &[&t]), self.now));
     }
     fn save_marks(&self, s: &Shared) {
         *s.marks.lock() = Some(options::write_marks(&self.marks));
@@ -541,7 +555,7 @@ impl App {
             host.save_settings(new.as_bytes()).then_some(())
         });
         self.headset_set = ok.is_some();
-        self.note = Some((if ok.is_some() { "Done. Restart the Switch to finish." } else { "Couldn't change Atmosphère's settings file." }.into(), self.now));
+        self.note = Some((self.tongue.say(if ok.is_some() { "Done. Restart the Switch to finish." } else { "Couldn't change Atmosphère's settings file." }).into(), self.now));
     }
 
     /// Goes somewhere in the book, and remembers where from. Of several jumps
@@ -634,7 +648,7 @@ impl App {
                         let to = (self.by as usize + if k == R { 1 } else { By::ALL.len() - 1 }) % By::ALL.len();
                         self.view(host, By::ALL[to]);
                     }
-                    MINUS => self.ask = Some(("Title, author, narrator or series".into(), self.only.clone())),
+                    MINUS => self.ask = Some((self.tongue.say("Title, author, narrator or series").into(), self.only.clone())),
                     B if !self.only.is_empty() => {
                         self.only.clear();
                         self.arrange();
@@ -813,12 +827,12 @@ impl App {
                 A => if let Some(Ok(h)) = &self.hits {
                     if let Some(f) = h.get(self.pick) {
                         *s.picked.lock() = Some((self.about.clone(), f.clone()));
-                        self.note = Some(("Details updated.".into(), self.now));
+                        self.note = Some((self.tongue.say("Details updated.").into(), self.now));
                         self.screen = Screen::Details;
                         self.lines = 0;
                     }
                 },
-                X | Y => self.ask = Some(("Title, author or Audible ID".into(), self.words.clone())),
+                X | Y => self.ask = Some((self.tongue.say("Title, author or Audible ID").into(), self.words.clone())),
                 B => { self.screen = Screen::Details; self.lines = 0 }
                 _ => {}
             },
@@ -854,7 +868,7 @@ impl App {
         if self.input.headset.is_some() {
             v.push(Row::Headset);
         }
-        v.push(Row::About);
+        v.extend([Row::Language, Row::About]);
         v
     }
     fn set(&mut self, s: &Shared, host: &impl Host, row: Row, k: u32) {
@@ -883,6 +897,11 @@ impl App {
                 self.go(Screen::Headset);
                 self.from = Screen::Options;
             },
+            Row::Language => {
+                o.tongue = turn(o.tongue as usize, NAMES.len() + 1) as u32;
+                self.tongue = o.tongue(self.system);
+                s.tongue.store(self.tongue.0, Relaxed);
+            }
             Row::About => if k == A {
                 host.save(Options::FILE, o.text().as_bytes());
                 let n = self.open.clone();
@@ -1017,7 +1036,7 @@ impl App {
             }
         }
         if let Some(gone) = s.erased.try_lock().and_then(|mut e| e.take()) {
-            self.note = Some((if gone { "Deleted." } else { "Couldn't delete it." }.into(), self.now));
+            self.note = Some((self.tongue.say(if gone { "Deleted." } else { "Couldn't delete it." }).into(), self.now));
         }
         let came = s.covers.try_lock().map(|mut c| core::mem::take(&mut *c)).unwrap_or_default();
         for (name, rgba) in came {
@@ -1059,7 +1078,7 @@ impl App {
         let playing = s.play.load(Relaxed);
         if s.slept.swap(false, Relaxed) {
             self.paused_at = self.now;
-            self.note = Some(("Sleep timer: stopped here.".into(), self.now));
+            self.note = Some((self.tongue.say("Sleep timer: stopped here.").into(), self.now));
             self.note_place(s);
             self.save(s);
         }
@@ -1205,12 +1224,25 @@ impl App {
     /// Buttons and what they do, along the bottom. Each can be touched. A
     /// button with no words shares those of the next one.
     fn hints(&mut self, all: &[(&str, &str, u32)]) {
-        const SIZE: f32 = 20.0;
+        let all: Vec<_> = all.iter().map(|h| (h.0, self.tongue.say(h.1), h.2)).collect();
+        // Smaller if another language needs more room.
+        let mut size = 20.0;
+        while size > 14.0 && self.hints_at(&all, size, false) > W - 60.0 {
+            size -= 1.0;
+        }
+        self.hints_at(&all, size, true);
+    }
+    /// How wide they are, after drawing them if asked to.
+    fn hints_at(&mut self, all: &[(&str, &str, u32)], size: f32, draw: bool) -> f32 {
         let c = &mut self.canvas;
         let wide = |c: &Canvas, k: &str| (c.width(Face::Bold, 17.0, k) + 16.0).max(28.0);
-        let gap = |what: &str| if what.is_empty() { 5.0 } else { 26.0 };
-        let words = |c: &Canvas, what: &str| if what.is_empty() { 0.0 } else { 9.0 + c.width(Face::Plain, SIZE, what) };
-        let total: f32 = all.iter().map(|h| wide(c, h.0) + words(c, h.1) + gap(h.1)).sum::<f32>() - 26.0;
+        let last = size * 1.3;
+        let gap = |what: &str| if what.is_empty() { 5.0 } else { last };
+        let words = |c: &Canvas, what: &str| if what.is_empty() { 0.0 } else { 9.0 + c.width(Face::Plain, size, what) };
+        let total: f32 = all.iter().map(|h| wide(c, h.0) + words(c, h.1) + gap(h.1)).sum::<f32>() - last;
+        if !draw {
+            return total;
+        }
         let mut x = (W - total) / 2.0;
         for (k, what, key) in all {
             let (w, from) = (wide(c, k), x);
@@ -1218,12 +1250,13 @@ impl App {
             c.text(Face::Bold, 17.0, x + (w - c.width(Face::Bold, 17.0, k)) / 2.0, 686.0, INK, k);
             x += w;
             if !what.is_empty() {
-                x = c.text(Face::Plain, SIZE, x + 9.0, 687.0, DIM, what);
+                x = c.text(Face::Plain, size, x + 9.0, 687.0, DIM, what);
             }
             let side = gap(what) / 2.0;
             self.acts.push(([from - side, 648.0, x - from + side * 2.0, 72.0], Act::Key(*key)));
             x += gap(what);
         }
+        total
     }
 
     fn battery(&mut self) {
@@ -1245,14 +1278,14 @@ impl App {
     /// "4 h 10 min left", at the book's own speed.
     fn left(&self, card: &Card) -> (String, f32) {
         if let Some(why) = card.problem {
-            return (why.into(), 0.0);
+            return (self.tongue.say(why).into(), 0.0);
         }
         let rate = card.rate.max(1) as u64;
         match self.place(&card.name) {
-            Some(p) if p.done => ("Finished".into(), 1.0),
+            Some(p) if p.done => (self.tongue.say("Finished").into(), 1.0),
             Some(p) if p.at > 0 => {
                 let left = card.length.saturating_sub(p.at) / rate * 100 / p.speed.max(1) as u64;
-                (format!("{} left", long(left)), p.at as f32 / card.length.max(1) as f32)
+                (self.tongue.fill("{0} left", &[&long(left)]), p.at as f32 / card.length.max(1) as f32)
             }
             _ => (long(card.length / rate), 0.0),
         }
@@ -1265,9 +1298,10 @@ impl App {
             self.scene(0.12, &[], false, 0.0);
             let c = &mut self.canvas;
             c.text(Face::Title, 60.0, 100.0, 190.0, INK, "Marlow");
-            c.text(Face::Plain, 26.0, 100.0, 236.0, DIM, "Audiobooks for the long way home.");
+            c.text(Face::Plain, 26.0, 100.0, 236.0, DIM, self.tongue.say("Audiobooks for the long way home."));
             let t = if s.scanned.load(Relaxed) { "Nothing to listen to yet. Press Y to add a book from your phone or computer." } else { "Looking for your books…" };
-            c.text(Face::Plain, 26.0, 100.0, 330.0, INK, t);
+            let t = self.tongue.say(t);
+            c.text(Face::Plain, c.fit(Face::Plain, 26.0, t, W - 200.0), 100.0, 330.0, INK, t);
             return self.hints(&[("Y", "Add books", Y), ("+", "Quit", PLUS)]);
         }
         let (cards, rows) = (self.shelves.books.clone(), self.shelves.rows.clone());
@@ -1284,6 +1318,7 @@ impl App {
                 let c = &mut self.canvas;
                 let y = from_top + r.y - 18.0;
                 let a = ((y - 96.0) / 16.0).clamp(0.0, 1.0); // gone before it slips under the tabs
+                let h = if h == NO_AUTHOR || h == NO_SERIES { self.tongue.say(h) } else { h };
                 let t = c.clip(Face::Title, 24.0, h, 640.0);
                 let x = c.text(Face::Title, 24.0, GRID_X, y, alpha(INK, a), &t);
                 c.rect(x + 16.0, y - 8.0, (W - 60.0 - x - 16.0).max(0.0), 1.0, alpha(FAINT, a));
@@ -1345,9 +1380,9 @@ impl App {
         }
         let Some(card) = cards.get(self.focus).cloned() else {
             let c = &mut self.canvas;
-            let t = c.clip(Face::Title, 34.0, &format!("Nothing here matches “{}”.", self.only), 780.0);
+            let t = c.clip(Face::Title, 34.0, &self.tongue.fill("Nothing here matches “{0}”.", &[&self.only]), 780.0);
             c.text(Face::Title, 34.0, GRID_X, 190.0, INK, &t);
-            c.text(Face::Plain, 23.0, GRID_X, 230.0, DIM, "It looks in titles, authors, narrators and series.");
+            c.text(Face::Plain, 23.0, GRID_X, 230.0, DIM, self.tongue.say("It looks in titles, authors, narrators and series."));
             return self.hints(&[("−", "Search again", MINUS), ("B", "Show all", B), ("Y", "Add books", Y), ("+", "Quit", PLUS)]);
         };
         self.cover(s, &card, 60.0, 112.0, 312.0, 1.0);
@@ -1358,7 +1393,7 @@ impl App {
             c.text(Face::Title, 27.0, 60.0, y, INK, &l);
             y += 33.0;
         }
-        for t in [&card.author, &card.series] {
+        for t in [&card.author, &self.tongue.series(&card.series)] {
             if !t.is_empty() {
                 let t = c.clip(Face::Plain, 21.0, t, 330.0);
                 c.text(Face::Plain, 21.0, 60.0, y, DIM, &t);
@@ -1367,7 +1402,7 @@ impl App {
         }
         c.text(Face::Bold, 24.0, 60.0, y + 8.0, if card.problem.is_some() { WARN } else { LAMP }, &left);
         let x = 60.0 + c.width(Face::Bold, 24.0, &left) + 16.0;
-        c.text(Face::Plain, 19.0, x, y + 7.0, DIM, &card.kind());
+        c.text(Face::Plain, 19.0, x, y + 7.0, DIM, self.tongue.say(&card.kind()));
         let started = self.place(&card.name).is_some_and(|p| p.at > 0 && !p.done);
         let mut h = vec![("A", if started { "Carry on" } else { "Listen" }, A), ("X", "Details", X), ("−", "Search", MINUS), ("Y", "Add books", Y)];
         match self.by {
@@ -1395,11 +1430,12 @@ impl App {
         key(c, x, "L");
         x += 40.0;
         for by in By::ALL {
-            let (on, w) = (by == self.by, c.width(Face::Bold, 20.0, by.name()) + 28.0);
+            let name = self.tongue.say(by.name());
+            let (on, w) = (by == self.by, c.width(Face::Bold, 20.0, name) + 28.0);
             if on {
                 c.round(x, 38.0, w, 34.0, 17.0, LAMP);
             }
-            c.text(Face::Bold, 20.0, x + 14.0, 62.0, if on { NIGHT } else { DIM }, by.name());
+            c.text(Face::Bold, 20.0, x + 14.0, 62.0, if on { NIGHT } else { DIM }, name);
             self.acts.push(([x, 20.0, w, 64.0], Act::Tab(by)));
             x += w + 4.0;
         }
@@ -1518,8 +1554,8 @@ impl App {
             y += size * 1.2;
         }
         y -= size * 0.42;
-        let by = if card.narrator.is_empty() { card.author.clone() } else { format!("{}, read by {}", card.author, card.narrator) };
-        for t in [&by, &card.series] {
+        let by = if card.narrator.is_empty() { card.author.clone() } else { self.tongue.fill("{0}, read by {1}", &[&card.author, &card.narrator]) };
+        for t in [&by, &self.tongue.series(&card.series)] {
             if !t.is_empty() {
                 let t = c.clip(Face::Plain, 23.0, t, room);
                 c.text(Face::Plain, 23.0, x, y + 10.0, DIM, &t);
@@ -1534,41 +1570,45 @@ impl App {
             Some(n) => {
                 let i = n.chapter_at(at);
                 let name = &n.chapters[i].title;
-                let name = if name.is_empty() { format!("Part {}", i + 1) } else { name.clone() };
+                let name = if name.is_empty() { self.tongue.fill("Part {0}", &[&format!("{}", i + 1)]) } else { name.clone() };
                 let name = c.clip(Face::Bold, 31.0, &name, room);
                 c.text(Face::Bold, 31.0, x, y, LAMP, &name);
                 y += 32.0;
                 let left = n.chapter_end(i).saturating_sub(at) / rate * 100 / speed;
-                c.text(Face::Plain, 21.0, x, y, DIM, &format!("Chapter {} of {}, {} left in it", i + 1, n.chapters.len(), clock(left)));
+                c.text(Face::Plain, 21.0, x, y, DIM, &self.tongue.fill("Chapter {0} of {1}, {2} left in it", &[&format!("{}", i + 1), &format!("{}", n.chapters.len()), &clock(left)]));
             }
-            None => { c.text(Face::Plain, 26.0, x, y, DIM, "Opening…"); }
+            None => { c.text(Face::Plain, 26.0, x, y, DIM, self.tongue.say("Opening…")); }
         }
         // What is set: speed and the sleep timer.
         let sleep = match s.sleep.load(Relaxed) {
             NO_TIMER => None,
-            CHAPTER_END => Some(String::from("Sleep at chapter end")),
-            l => Some(format!("Sleep in {}", if l < 60 * 48_000 { clock(l as u64 / 48_000) } else { long(l as u64 / 48_000) })),
+            CHAPTER_END => Some(String::from(self.tongue.say("Sleep at chapter end"))),
+            l => Some(self.tongue.fill("Sleep in {0}", &[&if l < 60 * 48_000 { clock(l as u64 / 48_000) } else { long(l as u64 / 48_000) }])),
         };
         let boost = s.boost.load(Relaxed);
         let mut cx = x;
-        for (t, on, key) in [
-            (format!("{}.{}×", speed / 100, speed / 10 % 10), speed != 100, ZR),
-            (sleep.clone().unwrap_or("No sleep timer".into()), sleep.is_some(), Y),
-            (if playing { "Playing".into() } else if s.ended.load(Relaxed) { "Finished".into() } else { "Paused".into() }, !playing, A),
+        let chips = [
+            (self.tongue.number(format!("{}.{}×", speed / 100, speed / 10 % 10)), speed != 100, ZR),
+            (sleep.clone().unwrap_or(self.tongue.say("No sleep timer").into()), sleep.is_some(), Y),
+            (self.tongue.say(if playing { "Playing" } else if s.ended.load(Relaxed) { "Finished" } else { "Paused" }).into(), !playing, A),
             (if boost > 0 { format!("+{boost} dB") } else { String::new() }, true, UP),
-            ("Options".into(), false, UP),
-        ] {
+            (self.tongue.say("Options").into(), false, UP),
+        ];
+        let last = chips.len() - 1;
+        let all: f32 = chips.iter().filter(|t| !t.0.is_empty()).map(|t| c.width(Face::Bold, 19.0, &t.0) + 42.0).sum::<f32>() + 8.0;
+        let size = libm::floorf(19.0 * ((room + 50.0) / all).min(1.0));
+        for (i, (t, on, key)) in chips.into_iter().enumerate() {
             if t.is_empty() {
                 continue;
             }
             // The way to the options is the only one that says which button.
-            let mark = if t == "Options" { 20.0 } else { 0.0 };
-            let w = c.width(Face::Bold, 19.0, &t) + 30.0 + mark;
+            let mark = if i == last { 20.0 } else { 0.0 };
+            let w = c.width(Face::Bold, size, &t) + 30.0 + mark;
             c.round(cx, 372.0, w, 34.0, 17.0, if on { alpha(LAMP, 0.2) } else { alpha(FAINT, 0.55) });
             if mark > 0.0 {
                 c.shape(&[(cx + 14.0, 393.0), (cx + 28.0, 393.0), (cx + 21.0, 384.0)], DIM);
             }
-            c.text(Face::Bold, 19.0, cx + 15.0 + mark, 395.5, if on { LAMP } else { DIM }, &t);
+            c.text(Face::Bold, size, cx + 15.0 + mark, 395.5, if on { LAMP } else { DIM }, &t);
             self.acts.push(([cx - 5.0, 360.0, w + 10.0, 58.0], Act::Key(key)));
             cx += w + 12.0;
         }
@@ -1576,10 +1616,10 @@ impl App {
             // What is under the finger, above it where it can be seen.
             let name = now.as_ref().filter(|n| n.chapters.len() > 1).map(|n| {
                 let i = n.chapter_at(at);
-                if n.chapters[i].title.is_empty() { format!("Part {}", i + 1) } else { n.chapters[i].title.clone() }
+                if n.chapters[i].title.is_empty() { self.tongue.fill("Part {0}", &[&format!("{}", i + 1)]) } else { n.chapters[i].title.clone() }
             });
             let slow = self.touching.map_or(1.0, |t| fine(t.1 .1));
-            let time = format!("{}{}", clock(at / rate), if slow == 1.0 { "" } else if slow > 0.1 { "  slow" } else { "  very slow" });
+            let time = format!("{}{}", clock(at / rate), if slow == 1.0 { "" } else { self.tongue.say(if slow > 0.1 { "  slow" } else { "  very slow" }) });
             let name = c.clip(Face::Bold, 24.0, name.as_deref().unwrap_or(""), 420.0);
             let (h, wide) = (if name.is_empty() { 44.0 } else { 74.0 }, c.width(Face::Bold, 24.0, &name).max(c.width(Face::Bold, 21.0, &time)) + 44.0);
             let mid = ROAD_X + ROAD_W * f;
@@ -1592,7 +1632,7 @@ impl App {
         } else if let Some(t) = self.back.filter(|b| self.now - b.1 < BACK) {
             let left = (BACK - (self.now - t.1)) as f32 / 1e6;
             let a = (left * 2.0).min(1.0);
-            let t = format!("Back to {}", clock(t.0 / rate));
+            let t = self.tongue.fill("Back to {0}", &[&clock(t.0 / rate)]);
             let w = c.width(Face::Bold, 20.0, &t) + 76.0;
             let bx = (W - w) / 2.0;
             c.round(bx, ROAD + 24.0, w, 36.0, 18.0, alpha(FAINT, a));
@@ -1600,10 +1640,11 @@ impl App {
             c.text(Face::Bold, 20.0, bx + 50.0, ROAD + 49.0, alpha(INK, a), &t);
             self.acts.push(([bx - 10.0, ROAD + 36.0, w + 20.0, 46.0], Act::Key(DOWN)));
         } else if now.is_some() && self.note.is_none() {
-            let w = c.width(Face::Bold, 18.0, "Bookmark") + 58.0;
+            let t = self.tongue.say("Bookmark");
+            let w = c.width(Face::Bold, 18.0, t) + 58.0;
             let bx = (W - w) / 2.0;
             c.shape(&[(bx + 14.0, ROAD + 34.0), (bx + 28.0, ROAD + 34.0), (bx + 21.0, ROAD + 43.0)], DIM);
-            c.text(Face::Bold, 18.0, bx + 40.0, ROAD + 45.0, DIM, "Bookmark");
+            c.text(Face::Bold, 18.0, bx + 40.0, ROAD + 45.0, DIM, t);
             self.acts.push(([bx - 10.0, ROAD + 36.0, w + 20.0, 46.0], Act::Key(DOWN)));
         }
         // Bookmarks are flags beside the road.
@@ -1615,8 +1656,8 @@ impl App {
         }
         let c = &mut self.canvas;
         c.text(Face::Bold, 22.0, ROAD_X, ROAD + 46.0, INK, &clock(at / rate));
-        let t = format!("{} to go", long(len.saturating_sub(at) / rate * 100 / speed));
-        let t = if s.ended.load(Relaxed) { "Home.".into() } else { t };
+        let t = self.tongue.fill("{0} to go", &[&long(len.saturating_sub(at) / rate * 100 / speed)]);
+        let t = if s.ended.load(Relaxed) { self.tongue.say("Home.").into() } else { t };
         c.text(Face::Bold, 22.0, ROAD_X + ROAD_W - c.width(Face::Bold, 22.0, &t), ROAD + 46.0, INK, &t);
         self.hints(&[
             ("A", if playing { "Pause" } else { "Play" }, A), ("‹", "", LEFT), ("›", "30 s", RIGHT), ("L", "", L), ("R", if now.as_ref().is_some_and(|n| n.chapters.len() < 2) { "5 min" } else { "Chapter" }, R),
@@ -1626,8 +1667,8 @@ impl App {
 
     fn heading(&mut self, t: &str, under: &str) {
         let c = &mut self.canvas;
-        let t = c.clip(Face::Title, 38.0, t, 1000.0);
-        c.text(Face::Title, 38.0, 100.0, 80.0, INK, &t);
+        let t = self.tongue.say(t);
+        c.text(Face::Title, c.fit(Face::Title, 38.0, t, 1000.0), 100.0, 80.0, INK, t);
         let u = c.clip(Face::Plain, 22.0, under, 1000.0);
         c.text(Face::Plain, 22.0, 100.0, 112.0, DIM, &u);
     }
@@ -1636,8 +1677,9 @@ impl App {
         let Some(n) = s.now() else { return self.go(Screen::Player) };
         let title = self.card(&n.name).map(|c| c.title.clone()).unwrap_or_default();
         self.heading(if self.marked { "Bookmarks" } else { "Chapters" }, &title);
-        let mut tx = W - 330.0;
-        for (t, on) in [("Chapters", !self.marked), ("Bookmarks", self.marked)] {
+        let tabs = [("Chapters", !self.marked), ("Bookmarks", self.marked)].map(|t| (self.tongue.say(t.0), t.1));
+        let mut tx = W - 90.0 - tabs.iter().map(|t| self.canvas.width(Face::Bold, 19.0, t.0) + 40.0).sum::<f32>();
+        for (t, on) in tabs {
             let c = &mut self.canvas;
             let w = c.width(Face::Bold, 19.0, t) + 30.0;
             c.round(tx, 50.0, w, 34.0, 17.0, if on { LAMP } else { alpha(FAINT, 0.55) });
@@ -1662,7 +1704,7 @@ impl App {
             }
             let col = if i == here { LAMP } else if i < here { DIM } else { INK };
             let name = &n.chapters[i].title;
-            let name = if name.is_empty() { format!("Part {}", i + 1) } else { name.clone() };
+            let name = if name.is_empty() { self.tongue.fill("Part {0}", &[&format!("{}", i + 1)]) } else { name.clone() };
             let name = c.clip(Face::Plain, 25.0, &name, 860.0);
             c.text(Face::Plain, 25.0, 108.0, y + 36.0, col, &name);
             let t = clock((n.chapter_end(i) - n.chapters[i].start) / n.rate.max(1) as u64);
@@ -1686,9 +1728,9 @@ impl App {
             }
             let k = n.chapter_at(at);
             let name = &n.chapters[k].title;
-            let name = if name.is_empty() { format!("Part {}", k + 1) } else { name.clone() };
+            let name = if name.is_empty() { self.tongue.fill("Part {0}", &[&format!("{}", k + 1)]) } else { name.clone() };
             let rate = n.rate.max(1) as u64;
-            let name = if n.chapters.len() < 2 { String::from("Bookmark") } else { format!("{name}, {} in", clock((at - n.chapters[k].start) / rate)) };
+            let name = if n.chapters.len() < 2 { String::from(self.tongue.say("Bookmark")) } else { self.tongue.fill("{0}, {1} in", &[&name, &clock((at - n.chapters[k].start) / rate)]) };
             let name = c.clip(Face::Plain, 25.0, &name, 860.0);
             c.text(Face::Plain, 25.0, 108.0, y + 36.0, INK, &name);
             let t = clock(at / rate);
@@ -1696,7 +1738,7 @@ impl App {
             self.acts.push(([84.0, y, W - 168.0, 61.0], Act::Item(i)));
         }
         if all.is_empty() {
-            self.canvas.text(Face::Plain, 25.0, 100.0, 200.0, DIM, "None in this book yet. Press Y here, or Down while listening.");
+            self.canvas.text(Face::Plain, 25.0, 100.0, 200.0, DIM, self.tongue.say("None in this book yet. Press Y here, or Down while listening."));
             return self.hints(&[("Y", "Add one here", Y), ("L", "", L), ("R", "Chapters", R), ("B", "Back", B)]);
         }
         self.hints(&[("A", "Go there", A), ("X", "Remove", X), ("Y", "Add one here", Y), ("L", "", L), ("R", "Chapters", R), ("B", "Back", B)]);
@@ -1707,50 +1749,60 @@ impl App {
         self.heading("Options", &title);
         let rows = self.rows();
         self.pick = self.pick.min(rows.len() - 1);
-        let o = self.options.clone();
+        let (o, l) = (self.options.clone(), self.tongue);
+        // One less than it takes to reach the line below.
+        let tall = (448.0 / rows.len() as f32).min(62.0);
         for (i, row) in rows.iter().enumerate() {
-            let y = 140.0 + i as f32 * 62.0;
+            let y = 140.0 + i as f32 * tall;
             let (name, value, arrows) = match row {
-                Row::Boost => ("Volume boost, for this book", match s.boost.load(Relaxed) { 0 => "Off".into(), b => format!("+{b} dB") }, true),
-                Row::Night => ("Sleep timer that starts itself at night", if o.night == 0 { "Off".into() } else { night(o.night) }, true),
-                Row::From => ("Night begins", hour(o.from), true),
-                Row::To => ("Night ends", hour(o.to), true),
+                Row::Boost => ("Volume boost, for this book", match s.boost.load(Relaxed) { 0 => String::from("Off"), b => format!("+{b} dB") }, true),
+                Row::Night => ("Sleep timer that starts itself at night", if o.night == 0 { "Off".into() } else { night(l, o.night) }, true),
+                Row::From => ("Night begins", hour(l, o.from), true),
+                Row::To => ("Night ends", hour(l, o.to), true),
                 Row::Next => ("Next book in the series", if o.next { "Starts by itself" } else { "Asks first" }.into(), true),
                 Row::Headset => ("Buttons on Bluetooth headphones", if self.input.headset == Some(true) { "On" } else if self.headset_set { "On after a restart" } else { "Off" }.into(), false),
+                Row::Language => ("Language", match NAMES.get((o.tongue as usize).wrapping_sub(1)) {
+                    Some(n) => String::from(*n),
+                    None => l.fill("{0} (the Switch's)", &[NAMES[self.system.0 as usize]]),
+                }, true),
                 Row::About => ("About this book", String::new(), false),
             };
+            let (name, value) = (l.say(name), l.say(&value));
             let on = i == self.pick;
             let c = &mut self.canvas;
             if on {
-                c.round(84.0, y, W - 168.0, 56.0, 8.0, DUSK);
-                c.rect(84.0, y + 10.0, 4.0, 36.0, LAMP);
+                c.round(84.0, y, W - 168.0, tall - 6.0, 8.0, DUSK);
+                c.rect(84.0, y + 10.0, 4.0, tall - 26.0, LAMP);
             }
-            c.text(Face::Plain, 25.0, 108.0, y + 36.0, INK, name);
-            let w = c.width(Face::Bold, 24.0, &value);
+            let line = y + tall / 2.0 + 5.0;
+            c.text(Face::Plain, 25.0, 108.0, line, INK, name);
+            let w = c.width(Face::Bold, 24.0, value);
             let right = W - 144.0;
-            c.text(Face::Bold, 24.0, right - w, y + 36.0, if on { LAMP } else { DIM }, &value);
-            self.acts.push(([84.0, y, W - 168.0, 62.0], Act::Item(i)));
+            c.text(Face::Bold, 24.0, right - w, line, if on { LAMP } else { DIM }, value);
+            self.acts.push(([84.0, y, W - 168.0, tall], Act::Item(i)));
             if on && arrows {
                 let c = &mut self.canvas;
-                let m = y + 28.0;
+                let m = y + tall / 2.0 - 3.0;
                 c.shape(&[(right - w - 26.0, m), (right - w - 16.0, m - 8.0), (right - w - 16.0, m + 8.0)], LAMP);
                 c.shape(&[(right + 26.0, m), (right + 16.0, m - 8.0), (right + 16.0, m + 8.0)], LAMP);
-                self.acts.push(([right - w - 60.0, y, 60.0, 62.0], Act::Key(LEFT)));
-                self.acts.push(([right, y, 60.0, 62.0], Act::Key(RIGHT)));
+                self.acts.push(([right - w - 60.0, y, 60.0, tall], Act::Key(LEFT)));
+                self.acts.push(([right, y, 60.0, tall], Act::Key(RIGHT)));
             }
         }
         let say = match rows[self.pick] {
             Row::Boost => "Makes a quiet recording louder. Loud parts are held back, so nothing crackles.".into(),
             Row::Night | Row::From | Row::To => match self.input.clock {
-                Some(t) => format!("Starts when you listen at night, unless a timer is already on. The Switch's clock says {}:{:02}.", t / 60, t % 60),
+                Some(t) => l.fill("Starts when you listen at night, unless a timer is already on. The Switch's clock says {0}.", &[&format!("{}:{:02}", t / 60, t % 60)]),
                 None => "The Switch doesn't know what time it is, so this can't work now.".into(),
             },
             Row::Next => "When a book ends. It never does so if nothing was pressed for three hours.".into(),
             Row::Headset if self.input.headset == Some(true) || self.headset_set => "Play and pause, and 30 seconds back or on.".into(),
             Row::Headset => "Press A to turn them on.".into(),
-            Row::About => String::new(),
+            Row::Language | Row::About => String::new(),
         };
-        self.canvas.text(Face::Plain, 20.0, 100.0, 612.0, DIM, &say);
+        let say = l.say(&say);
+        let size = self.canvas.fit(Face::Plain, 20.0, say, W - 200.0);
+        self.canvas.text(Face::Plain, size, 100.0, 616.0, DIM, say);
         self.hints(&[("‹", "", LEFT), ("›", "Change", RIGHT), ("B", "Back", B)]);
     }
 
@@ -1758,6 +1810,7 @@ impl App {
     fn answers(&mut self, all: &[&str], y: f32, warn: usize) {
         let mut x = 450.0;
         for (i, t) in all.iter().enumerate() {
+            let t = self.tongue.say(t);
             let c = &mut self.canvas;
             let w = c.width(Face::Bold, 25.0, t) + 64.0;
             let on = i == self.pick;
@@ -1776,17 +1829,18 @@ impl App {
         self.pick = self.pick.min(all.len() - 1);
         let (x, room) = (450.0, W - 450.0 - 100.0);
         let c = &mut self.canvas;
-        c.text(Face::Title, 38.0, x, 110.0, INK, "Home. You finished this one.");
+        c.text(Face::Title, 38.0, x, 110.0, INK, self.tongue.say("Home. You finished this one."));
         let mut y = 160.0;
         for l in c.wrap(Face::Bold, 26.0, &card.title, room, 2) {
             c.text(Face::Bold, 26.0, x, y, LAMP, &l);
             y += 34.0;
         }
         if let Some(n) = &next {
-            let t = c.clip(Face::Bold, 24.0, &format!("Next: {}", n.title), room);
+            let t = c.clip(Face::Bold, 24.0, &self.tongue.fill("Next: {0}", &[&n.title]), room);
             c.text(Face::Bold, 24.0, x, y + 8.0, INK, &t);
             let t = if counting { "It starts by itself. Press any button to stop that." } else { "It waits for you." };
-            c.text(Face::Plain, 23.0, x, y + 40.0, DIM, t);
+            let t = self.tongue.say(t);
+            c.text(Face::Plain, c.fit(Face::Plain, 23.0, t, room), x, y + 40.0, DIM, t);
             if counting {
                 // A ring that empties around the seconds.
                 let left = PAUSE.saturating_sub(self.now - at);
@@ -1807,13 +1861,13 @@ impl App {
                 c.text(Face::Bold, 96.0, mx - c.width(Face::Bold, 96.0, &t) / 2.0, my + 34.0, LAMP, &t);
             }
         } else if !card.series.is_empty() {
-            c.text(Face::Plain, 23.0, x, y + 8.0, DIM, "There is no later book of this series here to go on with.");
+            c.text(Face::Plain, 23.0, x, y + 8.0, DIM, self.tongue.say("There is no later book of this series here to go on with."));
         }
         for (i, a) in all.iter().enumerate() {
             let t = match a {
-                After::Next => format!("Play {}", next.as_ref().map_or("", |n| &n.title[..])),
-                After::Library => "Keep it, and go to the library".into(),
-                After::Delete => format!("Delete it and free {}", bytes(card.size)),
+                After::Next => self.tongue.fill("Play {0}", &[next.as_ref().map_or("", |n| &n.title[..])]),
+                After::Library => self.tongue.say("Keep it, and go to the library").into(),
+                After::Delete => self.tongue.fill("Delete it and free {0}", &[&bytes(self.tongue, card.size)]),
             };
             let c = &mut self.canvas;
             let t = c.clip(Face::Bold, 25.0, &t, room - 64.0);
@@ -1840,12 +1894,13 @@ impl App {
         }
         c.round(126.0, 214.0, 46.0, 92.0, 20.0, LAMP);
         c.round(328.0, 214.0, 46.0, 92.0, 20.0, LAMP);
-        c.text(Face::Title, 38.0, 450.0, 110.0, INK, "Use the buttons on your headphones?");
+        let t = self.tongue.say("Use the buttons on your headphones?");
+        c.text(Face::Title, c.fit(Face::Title, 38.0, t, room), 450.0, 110.0, INK, t);
         let say = "The Switch ignores the pause button on Bluetooth headphones unless a system setting is on. Marlow can add that setting to Atmosphère's settings file on the SD card.\n\nIt applies to the whole Switch, from the next restart. This is only asked once; you can change your mind under Options while listening.";
-        for (i, l) in c.wrap(Face::Plain, 23.0, say, room, 11).iter().enumerate() {
+        for (i, l) in c.wrap(Face::Plain, 23.0, self.tongue.say(say), room, 11).iter().enumerate() {
             c.text(Face::Plain, 23.0, 450.0, 160.0 + i as f32 * 32.0, DIM, l);
         }
-        self.answers(&["No thanks", "Turn them on"], 480.0, usize::MAX);
+        self.answers(&["No thanks", "Turn them on"], 520.0, usize::MAX);
         self.hints(&[("‹", "", LEFT), ("›", "Choose", RIGHT), ("A", if self.pick == 1 { "Turn them on" } else { "No thanks" }, A)]);
     }
 
@@ -1856,9 +1911,9 @@ impl App {
         let c = &mut self.canvas;
         let mut y = 420.0;
         let rate = card.rate.max(1) as u64;
-        let read = if card.narrator.is_empty() { String::new() } else { format!("Read by {}", card.narrator) };
-        let file = format!("{}, {}", card.kind(), bytes(card.size));
-        for t in [&card.author, &read, &card.series, &card.year, &long(card.length / rate), &file] {
+        let read = if card.narrator.is_empty() { String::new() } else { self.tongue.fill("Read by {0}", &[&card.narrator]) };
+        let file = format!("{}, {}", self.tongue.say(&card.kind()), bytes(self.tongue, card.size));
+        for t in [&card.author, &read, &self.tongue.series(&card.series), &card.year, &long(card.length / rate), &file] {
             if t.is_empty() { continue }
             for l in c.wrap(Face::Plain, 20.0, t, 300.0, 2) {
                 c.text(Face::Plain, 20.0, 100.0, y, DIM, &l);
@@ -1875,11 +1930,11 @@ impl App {
             y += 46.0;
         }
         let text = if !card.about.is_empty() { &card.about[..] } else {
-            match (card.looked, s.online.load(Relaxed)) {
+            self.tongue.say(match (card.looked, s.online.load(Relaxed)) {
                 (Looked::Nothing, _) => "No match in Audible's catalog. Press Y to look for it yourself.",
                 (Looked::NotYet, true) => "Not looked up yet. Marlow keeps trying while there is internet; press Y to search now.",
                 _ => "No description. Press Y to look for one.",
-            }
+            })
         };
         let all = c.wrap(Face::Plain, 23.0, &text.replace('\n', "\n\n"), room, 200);
         let fit = ((630.0 - y) / 32.0) as usize;
@@ -1901,29 +1956,35 @@ impl App {
         let pick = self.pick;
         let (x, room) = (450.0, W - 450.0 - 100.0);
         let c = &mut self.canvas;
-        c.text(Face::Title, 38.0, x, 110.0, INK, if self.offering { "You finished this one. Delete it?" } else { "Delete this book?" });
+        c.text(Face::Title, 38.0, x, 110.0, INK, self.tongue.say(if self.offering { "You finished this one. Delete it?" } else { "Delete this book?" }));
         let mut y = 160.0;
         for l in c.wrap(Face::Bold, 26.0, &card.title, room, 2) {
             c.text(Face::Bold, 26.0, x, y, LAMP, &l);
             y += 34.0;
         }
-        let (what, same) = if card.name.ends_with('/') { ("all its MP3s", "folder") } else { ("the file", "file") };
-        let mut say = format!("{}, {}\n\nThis deletes {what} from the SD card. It can't be undone.\nYour place is kept, in case you add the same {same} again.", card.kind(), bytes(card.size));
+        let l = self.tongue;
+        let what = if card.name.ends_with('/') {
+            "This deletes all its MP3s from the SD card. It can't be undone.\nYour place is kept, in case you add the same folder again."
+        } else {
+            "This deletes the file from the SD card. It can't be undone.\nYour place is kept, in case you add the same file again."
+        };
+        let mut say = format!("{}, {}\n\n{}", l.say(&card.kind()), bytes(l, card.size), l.say(what));
         if let Some(kind) = twin {
-            say += &format!("\nYour {kind} copy stays.");
+            say.push('\n');
+            say += &l.fill("Your {0} copy stays.", &[l.say(&kind)]);
         }
         for l in c.wrap(Face::Plain, 23.0, &say, room, 9) {
             c.text(Face::Plain, 23.0, x, y, DIM, &l);
             y += 32.0;
         }
-        self.answers(&["Keep it", "Delete"], 440.0, 1);
+        self.answers(&["Keep it", "Delete"], y.max(440.0), 1);
         self.hints(&[("‹", "", LEFT), ("›", "Choose", RIGHT), ("A", if pick == 1 { "Delete" } else { "Keep it" }, A), ("B", "Back", B)]);
     }
 
     fn find(&mut self) {
         let Some(card) = self.card(&self.about).cloned() else { return self.go(Screen::Library) };
         let ours = meta::minutes(&card);
-        self.heading("Which book is this?", &format!("Your file runs {}. The right one should be about as long.", long(ours as u64 * 60)));
+        self.heading("Which book is this?", &self.tongue.fill("Your file runs {0}. The right one should be about as long.", &[&long(ours as u64 * 60)]));
         let c = &mut self.canvas;
         c.round(100.0, 134.0, W - 200.0, 50.0, 25.0, alpha(FAINT, 0.6));
         let t = c.clip(Face::Plain, 24.0, &self.words, W - 300.0);
@@ -1933,14 +1994,14 @@ impl App {
         let say = match &self.hits {
             None => Some("Looking in Audible's catalog…"),
             Some(Err(why)) => {
-                failed = format!("Couldn't search Audible: {why}.");
+                failed = self.tongue.fill("Couldn't search Audible: {0}.", &[&self.tongue.why(why)]);
                 Some(&failed[..])
             }
             Some(Ok(h)) if h.is_empty() => Some("Nothing found. Press X to try other words, or the Audible ID (it starts with B0)."),
             _ => None,
         };
         if let Some(t) = say {
-            for (i, l) in c.wrap(Face::Plain, 25.0, t, W - 200.0, 4).iter().enumerate() {
+            for (i, l) in c.wrap(Face::Plain, 25.0, self.tongue.say(t), W - 200.0, 4).iter().enumerate() {
                 c.text(Face::Plain, 25.0, 100.0, 250.0 + i as f32 * 34.0, DIM, l);
             }
         }
@@ -1955,14 +2016,15 @@ impl App {
                 }
                 let t = c.clip(Face::Bold, 25.0, &f.title, 800.0);
                 c.text(Face::Bold, 25.0, 108.0, y + 34.0, INK, &t);
-                let by = if f.narrator.is_empty() { f.author.clone() } else { format!("{}, read by {}", f.author, f.narrator) };
+                let by = if f.narrator.is_empty() { f.author.clone() } else { self.tongue.fill("{0}, read by {1}", &[&f.author, &f.narrator]) };
                 let by = c.clip(Face::Plain, 20.0, &by, 800.0);
                 c.text(Face::Plain, 20.0, 108.0, y + 62.0, DIM, &by);
                 let same = f.minutes > 0 && f.minutes.abs_diff(ours) <= (ours / 100).max(3);
                 let t = if f.minutes == 0 { String::new() } else { long(f.minutes as u64 * 60) };
                 c.text(Face::Bold, 22.0, W - 108.0 - c.width(Face::Bold, 22.0, &t), y + 34.0, if same { LAMP } else { DIM }, &t);
                 if same {
-                    c.text(Face::Plain, 18.0, W - 108.0 - c.width(Face::Plain, 18.0, "same length"), y + 62.0, LAMP, "same length");
+                    let t = self.tongue.say("same length");
+                    c.text(Face::Plain, 18.0, W - 108.0 - c.width(Face::Plain, 18.0, t), y + 62.0, LAMP, t);
                 }
                 self.acts.push(([84.0, y, W - 168.0, 88.0], Act::Item(i)));
             }
@@ -1971,13 +2033,15 @@ impl App {
     }
 
     fn add(&mut self, s: &Shared) {
-        self.heading("Add books", "From a phone or computer on the same Wi-Fi.");
+        self.heading("Add books", self.tongue.say("From a phone or computer on the same Wi-Fi."));
+        let l = self.tongue;
         let ip = self.input.ip;
         let pin = s.pin.load(Relaxed);
         let c = &mut self.canvas;
         let x = 500.0;
         if ip == [0; 4] {
-            c.text(Face::Plain, 26.0, 100.0, 220.0, WARN, "The Switch isn't on Wi-Fi. Connect it in System Settings, then come back.");
+            let t = l.say("The Switch isn't on Wi-Fi. Connect it in System Settings, then come back.");
+            c.text(Face::Plain, c.fit(Face::Plain, 26.0, t, W - 200.0), 100.0, 220.0, WARN, t);
         } else {
             let site = format!("{}.{}.{}.{}:8080", ip[0], ip[1], ip[2], ip[3]);
             // The PIN goes after a #, which browsers keep to themselves.
@@ -1995,9 +2059,9 @@ impl App {
                         }
                     }
                 }
-                c.text(Face::Plain, 20.0, 100.0, 150.0 + side + 30.0, DIM, "Scan with your phone's camera");
+                c.text(Face::Plain, 20.0, 100.0, 150.0 + side + 30.0, DIM, l.say("Scan with your phone's camera"));
             }
-            c.text(Face::Plain, 22.0, x, 176.0, DIM, "or open this in a browser");
+            c.text(Face::Plain, 22.0, x, 176.0, DIM, l.say("or open this in a browser"));
             c.text(Face::Bold, 40.0, x, 220.0, INK, &format!("http://{site}"));
             c.text(Face::Plain, 22.0, x, 272.0, DIM, "PIN");
             c.text(Face::Bold, 40.0, x, 316.0, LAMP, &format!("{:03} {:03}", pin / 1000, pin % 1000));
@@ -2008,7 +2072,7 @@ impl App {
             let t = c.clip(Face::Plain, 21.0, u.name.rsplit_once('.').map_or(&u.name[..], |n| n.0), 500.0);
             c.text(Face::Plain, 21.0, x, y, INK, &t);
             let f = u.got as f32 / u.size.max(1) as f32;
-            let t = if u.done { "Here".into() } else { format!("{:.0}%", f * 100.0) };
+            let t = if u.done { l.say("Here").into() } else { format!("{:.0}%", f * 100.0) };
             c.text(Face::Bold, 21.0, W - 100.0 - c.width(Face::Bold, 21.0, &t), y, if u.done { LAMP } else { DIM }, &t);
             c.rect(x, y + 12.0, W - 100.0 - x, 4.0, FAINT);
             c.rect(x, y + 12.0, (W - 100.0 - x) * f, 4.0, LAMP);
@@ -2017,16 +2081,17 @@ impl App {
         let on = s.online.load(Relaxed);
         let trouble = s.trouble.lock().clone().filter(|_| on);
         if let Some(why) = trouble {
-            let t = format!("Couldn't look books up: {why}.");
+            let t = l.fill("Couldn't look books up: {0}.", &[&l.why(&why)]);
             for (i, l) in c.wrap(Face::Plain, 20.0, &t, W - 200.0, 2).iter().enumerate() {
                 c.text(Face::Plain, 20.0, 100.0, 550.0 + i as f32 * 26.0, WARN, l);
             }
         }
-        c.text(Face::Plain, 20.0, 100.0, 612.0, DIM, if on {
+        let t = l.say(if on {
             "Book details: on. Titles and authors are sent to Audible (Amazon) to find narrators and descriptions."
         } else {
             "Book details: off. Nothing is sent to Audible unless you search yourself."
         });
+        c.text(Face::Plain, c.fit(Face::Plain, 20.0, t, W - 200.0), 100.0, 612.0, DIM, t);
         self.hints(&[("B", "Done", B), ("X", if on { "Turn book details off" } else { "Turn book details on" }, X)]);
     }
 }

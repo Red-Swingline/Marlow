@@ -98,6 +98,9 @@ impl Host for Pc {
     fn settings(&self) -> Option<Vec<u8>> {
         Some(std::fs::read(self.own.join("system_settings.ini")).unwrap_or_default())
     }
+    fn language(&self) -> String {
+        std::env::var("MARLOW_LANG").unwrap_or_default()
+    }
     fn save_settings(&self, b: &[u8]) -> bool {
         std::fs::write(self.own.join("system_settings.ini"), b).is_ok()
     }
@@ -302,7 +305,7 @@ fn tour(app: &mut App, s: &Shared, host: &Pc, show: &mut Show, out: &std::path::
         (0, 1, "loading"), (0, 500, "library"), (RIGHT, 40, "library-next"), (X, 60, "details"), (X, 20, "delete"), (RIGHT, 20, "delete-yes"), (B, 5, ""), (DOWN, 20, "details-down"), (Y, 260, "find"), (B, 10, ""), (B, 10, ""),
         (LEFT, 10, ""), (A, 60, "player-start"), (R, 30, ""), (R, 30, ""), (R, 30, ""), (R, 30, ""), (ZR, 30, ""), (ZR, 30, ""), (Y, 90, "player"),
         (MINUS, 40, "chapters"), (B, 20, ""), (A, 60, "paused"), (B, 60, "library-after"), (Y, 60, "add"), (B, 20, ""),
-        (B, 60, ""), (0, 6, "drag"), (0, 6, "drag-slow"), (0, 30, "back"), (0, 70, "headset"), (B, 20, ""), (UP, 20, "options"), (DOWN, 5, ""), (RIGHT, 5, ""), (RIGHT, 20, "options-night"), (B, 10, ""), (DOWN, 5, ""), (0, 1800, ""), (DOWN, 60, "bookmarked"), (MINUS, 10, ""), (R, 20, "bookmarks"), (B, 5, ""), (0, 160, "ended"), (0, 420, "ended-soon"), (DOWN, 10, "ended-stopped"), (B, 60, ""),
+        (B, 60, ""), (0, 6, "drag"), (0, 6, "drag-slow"), (0, 30, "back"), (0, 70, "headset"), (B, 20, ""), (UP, 20, "options"), (DOWN, 5, ""), (RIGHT, 5, ""), (RIGHT, 20, "options-night"), (DOWN, 5, ""), (DOWN, 5, ""), (DOWN, 5, ""), (DOWN, 5, ""), (DOWN, 20, "options-language"), (B, 10, ""), (DOWN, 5, ""), (0, 1800, ""), (DOWN, 60, "bookmarked"), (MINUS, 10, ""), (R, 20, "bookmarks"), (B, 5, ""), (0, 160, "ended"), (0, 420, "ended-soon"), (DOWN, 10, "ended-stopped"), (B, 60, ""),
         (R, 90, "by-title"), (ZR, 20, "by-title-skip"), (R, 90, "by-author"), (ZR, 90, "by-author-next"), (R, 90, "by-series"), (0, 90, "search"), (0, 40, "search-none"),
     ];
     for (held, frames, name) in list {

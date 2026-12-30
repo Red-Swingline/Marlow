@@ -20,7 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "0.1.0"
+#define VERSION "0.2.0"
 #define BOOKS "sdmc:/audiobooks"
 
 typedef struct Marlow Marlow;
@@ -69,6 +69,13 @@ int hw_open(const char *path, int how) {
 s64 hw_size(const char *path) {
     struct stat s;
     return stat(path, &s) == 0 ? (s64)s.st_size : -1;
+}
+u64 hw_language(void) {
+    u64 code = 0; // such as "es-419"
+    if (R_FAILED(setInitialize())) return 0;
+    if (R_FAILED(setGetSystemLanguage(&code))) code = 0;
+    setExit();
+    return code;
 }
 int hw_folder(const char *path, int make) {
     struct stat s;
@@ -255,8 +262,8 @@ ssize_t hw_fetch(const char *url, u8 *buf, size_t max, char *why, size_t why_max
         time_t now = time(NULL);
         char day[40] = "unknown";
         struct tm *t = localtime(&now);
-        if (t) strftime(day, sizeof day, "%B %d, %Y", t);
-        snprintf(why, why_max, "the secure connection was refused. The Switch's date is %s; if that's wrong, set it in System Settings", day);
+        if (t) strftime(day, sizeof day, "%Y-%m-%d", t);
+        snprintf(why, why_max, "date %s", day); // the screen makes a sentence of it
     } else snprintf(why, why_max, "%s (%d)", error[0] ? error : curl_easy_strerror(r), r);
     if (!atomic_load(&quit)) probe();
     return -1;

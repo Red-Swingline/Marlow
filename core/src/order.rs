@@ -4,6 +4,10 @@ use crate::shelf::{Card, Place};
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 use core::cmp::Reverse;
 
+/// Headings for what has none.
+pub const NO_AUTHOR: &str = "No author";
+pub const NO_SERIES: &str = "Not in a series";
+
 pub const COLS: usize = 4;
 pub const ROW: f32 = 246.0;
 /// Room for a heading above a row.
@@ -142,9 +146,9 @@ pub fn arrange(cards: &[Arc<Card>], places: &[Place], by: By, words: &str) -> Sh
             }
             By::Author => {
                 let (name, key) = author(c);
-                (none(name.is_empty(), key), if name.is_empty() { "No author".into() } else { name }, 0, none(part.is_empty(), plain(part)), n)
+                (none(name.is_empty(), key), if name.is_empty() { NO_AUTHOR.into() } else { name }, 0, none(part.is_empty(), plain(part)), n)
             }
-            By::Series => (none(part.is_empty(), plain(part)), if part.is_empty() { "Not in a series".into() } else { part.into() }, 0, String::new(), n),
+            By::Series => (none(part.is_empty(), plain(part)), if part.is_empty() { NO_SERIES.into() } else { part.into() }, 0, String::new(), n),
         };
         // The file's name last, so twins never trade places.
         ((group, Reverse(turn), within, n, title, c.name.clone()), head, c.clone())

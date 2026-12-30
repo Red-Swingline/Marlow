@@ -32,6 +32,7 @@ extern "C" {
     // From main.c
     fn hw_open(path: *const c_char, how: c_int) -> c_int;
     fn hw_size(path: *const c_char) -> i64;
+    fn hw_language() -> u64;
     /// Whether there is such a folder, after making it if asked to.
     fn hw_folder(path: *const c_char, make: c_int) -> c_int;
     fn hw_free() -> u64;
@@ -201,6 +202,10 @@ impl Host for Switch {
     }
     fn rest(&self) {
         unsafe { hw_rest(50) }
+    }
+    fn language(&self) -> String {
+        // A short code, packed into 8 bytes.
+        String::from_utf8_lossy(&unsafe { hw_language() }.to_le_bytes()).trim_end_matches('\0').into()
     }
     fn settings(&self) -> Option<Vec<u8>> {
         // Not there, or not to be read, are different things.

@@ -3,6 +3,7 @@
 //! Books arrive in pieces, in order, into a side file named after the book,
 //! its size and its date. After a dropped connection the page asks how much
 //! arrived and carries on from there.
+use crate::tongue::Tongue;
 use alloc::{format, string::String, vec::Vec};
 
 pub trait Conn {
@@ -32,6 +33,7 @@ const MAX_WRONG: u32 = 10;
 pub struct Server {
     pin: String,
     wrong: u32,
+    pub tongue: Tongue,
 }
 
 struct Request {
@@ -117,7 +119,7 @@ fn reply(c: &mut dyn Conn, code: &str, kind: &str, body: &str) {
 
 impl Server {
     pub fn new(pin: String) -> Self {
-        Server { pin, wrong: 0 }
+        Server { pin, wrong: 0, tongue: Tongue::default() }
     }
     /// Too many wrong PINs: it needs a new one.
     pub fn locked(&self) -> bool {
@@ -146,42 +148,42 @@ impl Server {
         let have = n - end - 4;
 
         match (&r.method[..], &r.path[..]) {
-            ("GET", "/") => return reply(c, "200 OK", "text/html", PAGE),
+            ("GET", "/") => return reply(c, "200 OK", "text/html", &self.tongue.page(PAGE)),
             ("GET", "/book") | ("PUT", "/book") => {}
             _ => return reply(c, "404 Not Found", "text/plain", ""),
         }
         if self.locked() {
-            return reply(c, "403 Forbidden", "text/plain", "Too many wrong PINs. Look at the Switch for a new one.");
+            return reply(c, "403 Forbidden", "text/plain", self.tongue.say("Too many wrong PINs. Look at the Switch for a new one."));
         }
         if r.pin != self.pin {
             self.wrong += !r.pin.is_empty() as u32;
-            return reply(c, "401 Unauthorized", "text/plain", "Wrong PIN.");
+            return reply(c, "401 Unauthorized", "text/plain", self.tongue.say("Wrong PIN."));
         }
         self.wrong = 0;
 
         let tag = r.get("tag").filter(|t| (1..=16).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric()));
         let total = r.get("size").and_then(|s| s.parse::<u64>().ok());
         let Some(name) = r.get("name").and_then(safe_name) else {
-            return reply(c, "400 Bad Request", "text/plain", "Only .m4b, .m4a, .mp3 and .zip files, with a plain name.");
+            return reply(c, "400 Bad Request", "text/plain", self.tongue.say("Only .m4b, .m4a, .mp3 and .zip files, with a plain name."));
         };
         let (Some(tag), Some(total)) = (tag, total) else { return reply(c, "400 Bad Request", "text/plain", "") };
         if total == 0 || total > MAX_BOOK {
-            return reply(c, "413 Too Large", "text/plain", "The SD card can't hold a file over 4 GB.");
+            return reply(c, "413 Too Large", "text/plain", self.tongue.say("The SD card can't hold a file over 4 GB."));
         }
         if store.size(name).is_some() {
-            return reply(c, "409 Conflict", "text/plain", "Already on the Switch.");
+            return reply(c, "409 Conflict", "text/plain", self.tongue.say("Already on the Switch."));
         }
         let part = format!("{name}.{total}-{tag}.part");
         let mut done = store.size(&part).unwrap_or(0);
         if store.free() < total.saturating_sub(done) + (16 << 20) {
-            return reply(c, "507 Full", "text/plain", "Not enough room on the SD card.");
+            return reply(c, "507 Full", "text/plain", self.tongue.say("Not enough room on the SD card."));
         }
         let say = |c: &mut dyn Conn, done: u64| reply(c, "200 OK", "text/plain", &format!("{done}"));
         if r.method == "GET" {
             // A book that arrived whole but was never named, say by a power cut.
             if done == total {
                 if let Err(why) = store.finish(&part, name) {
-                    return reply(c, "422 Not A Book", "text/plain", why);
+                    return reply(c, "422 Not A Book", "text/plain", self.tongue.say(why));
                 }
             }
             return say(c, done);
@@ -204,7 +206,7 @@ impl Server {
                 gone = got == 0;
             }
             if n > 0 && !store.append(&part, &buf[..n]) {
-                return reply(c, "500 Card Error", "text/plain", "Couldn't write to the SD card.");
+                return reply(c, "500 Card Error", "text/plain", self.tongue.say("Couldn't write to the SD card."));
             }
             done += n as u64;
             left -= n as u64;
@@ -215,7 +217,7 @@ impl Server {
         }
         if done == total {
             if let Err(why) = store.finish(&part, name) {
-                return reply(c, "422 Not A Book", "text/plain", why);
+                return reply(c, "422 Not A Book", "text/plain", self.tongue.say(why));
             }
         }
         say(c, done)

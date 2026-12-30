@@ -18,7 +18,7 @@ $(OUT).elf: build/main.o $(RUST)
 	$(CXX) -specs=$(DEVKITPRO)/libnx/switch.specs $(ARCH) -Wl,--gc-sections $^ $(LIBS) -o $@
 
 $(OUT).nacp: Makefile
-	nacptool --create "Marlow" "Red-Swingline" "0.1.0" $@
+	nacptool --create "Marlow" "Red-Swingline" "0.2.0" $@
 
 $(OUT).nro: $(OUT).elf $(OUT).nacp icon.jpg
 	elf2nro $< $@ --icon=icon.jpg --nacp=$(OUT).nacp

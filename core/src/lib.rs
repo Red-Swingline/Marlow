@@ -17,6 +17,7 @@ pub mod headset;
 pub mod limit;
 pub mod options;
 pub mod stretch;
+pub mod tongue;
 #[cfg(test)]
 mod tests;
 
@@ -69,6 +70,10 @@ pub trait Host: Sync {
     }
     fn save_settings(&self, _text: &[u8]) -> bool {
         false
+    }
+    /// The system's language, as a code such as `es-419`.
+    fn language(&self) -> String {
+        String::new()
     }
     /// Waits a little.
     fn rest(&self);

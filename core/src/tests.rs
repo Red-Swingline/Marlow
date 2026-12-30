@@ -805,7 +805,7 @@ fn options_and_bookmarks_survive() {
     use crate::{options::*, shelf::*};
     let d = Ram(Default::default(), 0.into());
     assert_eq!(Options::load(&d), Options::default());
-    let o = Options { night: END, from: 23, to: 7, next: false };
+    let o = Options { night: END, from: 23, to: 7, next: false, tongue: 5 };
     crate::Host::save(&d, Options::FILE, o.text().as_bytes());
     assert_eq!(Options::load(&d), o);
     crate::Host::save(&d, Options::FILE, b"night=7\nfrom=99\nrubbish\nto=x\n\xff");
@@ -1099,4 +1099,96 @@ fn a_series_can_be_heard_again() {
         // The last heard stands first.
         b.press(RIGHT); b.press(RIGHT); b.press(A);
     }
+}
+
+// ---- languages
+
+/// Every string in the code, without tests or comments.
+fn strings(code: &str) -> Vec<String> {
+    let mut all = vec![];
+    for l in code.lines().filter(|l| !l.trim_start().starts_with("//")) {
+        let mut rest = l;
+        while let Some(i) = rest.find('"') {
+            let mut s = String::new();
+            let mut c = rest[i + 1..].chars();
+            let mut used = i + 1;
+            while let Some(x) = c.next() {
+                used += x.len_utf8();
+                match x {
+                    '"' => break,
+                    '\\' => {
+                        let Some(y) = c.next() else { break }; // goes on on the next line
+                        used += y.len_utf8();
+                        s.push(if y == 'n' { '\n' } else { y });
+                    }
+                    x => s.push(x),
+                }
+            }
+            all.push(s);
+            rest = &rest[used..];
+        }
+    }
+    all
+}
+
+#[test]
+fn every_line_is_in_every_language() {
+    use crate::{draw::{Canvas, Face}, tongue::*};
+    let known = |s: &str| LINES.iter().any(|l| l.0 == s);
+    // Not words, or the same everywhere.
+    let same = ["Marlow", "MP3", "AM", "PM", " {} {}", "{h} h", "{m} min", "{h} h {m} min", "{minutes} min", "+{b} dB", "+{boost} dB", "30 s", "5 min", "PIN", "offline", "asked", "system_settings.bak"];
+    let mut missing: Vec<String> = strings(include_str!("ui.rs")).into_iter()
+        .filter(|s| s.split(|c: char| !c.is_alphabetic()).any(|w| w.chars().count() > 2) && !s.ends_with(".txt") && !s.starts_with("http://") && !known(s) && !same.contains(&&s[..])).collect();
+    for what in ["Recent", "Title", "Author", "Series", crate::order::NO_AUTHOR, crate::order::NO_SERIES, "MP3 folder"] {
+        if !known(what) { missing.push(what.into()) }
+    }
+    for code in [include_str!("shelf.rs"), include_str!("web.rs")] {
+        missing.extend(strings(code).into_iter().filter(|s| s.starts_with(char::is_uppercase) && s.contains(' ') && !s.starts_with("HTTP/") && !known(s)));
+    }
+    let mut page = PAGE;
+    while let Some((_, (line, rest))) = page.split_once("[[").map(|x| (x.0, x.1.split_once("]]").unwrap())) {
+        page = rest;
+        if line != "en" && !known(line) { missing.push(line.into()) }
+        // They stand between straight quotes there.
+        for l in LINES.iter().filter(|l| l.0 == line).flat_map(|l| l.1.iter()) {
+            assert!(!l.contains(['\'', '"', '\\', '`', '\n']), "{l}");
+        }
+    }
+    assert_eq!(missing, [String::new(); 0]);
+
+    let holes = |s: &str| { let mut h: Vec<String> = s.match_indices('{').map(|i| s[i.0..i.0 + 3].into()).collect(); h.sort(); h };
+    let c = Canvas::default();
+    for (i, (line, all)) in LINES.iter().enumerate() {
+        assert!(LINES[..i].iter().all(|l| l.0 != *line), "{line} is there twice");
+        for t in all {
+            assert_eq!(holes(line), holes(t), "{t}");
+            assert_eq!(line.ends_with('.'), t.ends_with('.'), "{t}");
+            assert_eq!(line.starts_with(' '), t.starts_with(' '), "{t}");
+            for x in t.chars().filter(|x| *x != '\n') {
+                assert!([Face::Plain, Face::Bold, Face::Title].iter().all(|f| c.has(*f, x)), "no {x} for {t}");
+            }
+        }
+    }
+    for t in 0..6 {
+        let p = Tongue(t).page(PAGE);
+        assert!(!p.contains("[[") && !p.contains("]]") && p.contains(&format!("lang=\"{}\"", Tongue(t).code())));
+    }
+}
+
+#[test]
+fn languages() {
+    use crate::{options::Options, tongue::*};
+    for (code, t) in [("en-US", 0), ("es-419", 1), ("pt-BR", 2), ("fr-CA", 3), ("de_DE.UTF-8", 4), ("it", 5), ("ja", 0), ("", 0), ("é", 0)] {
+        assert_eq!(Tongue::from_code(code), Tongue(t), "{code}");
+    }
+    let de = Tongue(4);
+    assert_eq!(de.series("Bobiverse, Book 5"), "Bobiverse, Band 5");
+    assert_eq!(de.series("Bobiverse"), "Bobiverse");
+    // A title with braces in it stays as it is.
+    assert_eq!(de.fill("Finished: {0}", &["{1} {"]), "Beendet: {1} {");
+    assert_eq!(de.say("not ours"), "not ours");
+    assert!(de.why("date 2017-01-01").contains("Switch ist 2017-01-01;") && de.why("timed out") == "timed out");
+    assert_eq!(de.number("1.5".into()), "1,5");
+    let o = Options { tongue: 3, ..Options::default() };
+    assert_eq!((o.tongue(de), Options::default().tongue(de)), (Tongue(2), de));
 }

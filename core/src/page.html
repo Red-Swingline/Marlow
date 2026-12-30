@@ -1,26 +1,26 @@
-<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Add audiobooks</title><link rel="icon" href="data:,">
+<!doctype html><html lang="[[en]]"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>[[Add audiobooks]]</title><link rel="icon" href="data:,">
 <style>
 :root{color-scheme:dark}body{margin:0 auto;padding:2rem 1rem;max-width:36rem;background:#15130f;color:#eee6d8;font:18px/1.5 system-ui,sans-serif}
 h1{font-size:1.5rem;margin:0 0 1rem}label{display:block;margin:1rem 0}#pin{font:inherit;width:7em;letter-spacing:.2em;padding:.5rem;margin-left:.5rem;background:#241f18;color:inherit;border:1px solid #6b5f4c;border-radius:6px}
 #drop{border:2px dashed #8d7a58;border-radius:12px;padding:2.5rem 1rem;text-align:center;cursor:pointer}#drop.on,#drop:focus-within{background:#2a2419;border-color:#e2b457}#files,#folder{position:absolute;opacity:0;width:1px;height:1px}#pick{display:inline;border:1px solid #6b5f4c;border-radius:6px;padding:.5rem .8rem;cursor:pointer}#pick:focus-within{border-color:#e2b457}
 li{list-style:none;margin:1rem 0;overflow-wrap:anywhere}ul{padding:0}progress{display:block;width:100%;accent-color:#e2b457}.bad{color:#ff9d80}small{color:#b9ab91}
 </style>
-<h1>Add audiobooks</h1>
-<label>PIN on the Switch <input id="pin" inputmode="numeric" autocomplete="off" maxlength="6"></label>
-<label id="drop">Drop .m4b, .mp3 or .zip files here, or a folder of MP3s,<br>or tap to choose files<input id="files" type="file" multiple accept=".m4b,.m4a,.mp3,.zip,audio/mp4,audio/x-m4b,audio/mpeg,application/zip"></label>
-<p><label id="pick">Choose a folder<input id="folder" type="file" webkitdirectory multiple></label> <small>A folder of MP3s becomes one book.</small></p>
+<h1>[[Add audiobooks]]</h1>
+<label>[[PIN on the Switch]] <input id="pin" inputmode="numeric" autocomplete="off" maxlength="6"></label>
+<label id="drop">[[Drop .m4b, .mp3 or .zip files here, or a folder of MP3s,<br>or tap to choose files]]<input id="files" type="file" multiple accept=".m4b,.m4a,.mp3,.zip,audio/mp4,audio/x-m4b,audio/mpeg,application/zip"></label>
+<p><label id="pick">[[Choose a folder]]<input id="folder" type="file" webkitdirectory multiple></label> <small>[[A folder of MP3s becomes one book.]]</small></p>
 <ul id="list" aria-live="polite"></ul>
 <script>
-const $=i=>document.getElementById(i),PIECE=8<<20,wait=ms=>new Promise(r=>setTimeout(r,ms));
+const $=i=>document.getElementById(i),PIECE=8<<20,wait=ms=>new Promise(r=>setTimeout(r,ms)),fill=(t,...a)=>t.replace(/\{(\d)\}/g,(_,i)=>a[i]);
 let line=Promise.resolve();
 if(/^#\d{6}$/.test(location.hash)){$('pin').value=location.hash.slice(1);history.replaceState(0,'','/')}
 function add(files){for(const x of files){let f=x;
  const made=Array.isArray(x),size=made?x[1].reduce((n,p)=>n+p[1].size,0):x.size;
  const li=document.createElement('li'),p=document.createElement('progress'),s=document.createElement('small');
- li.append(made?`${x[0]} (${x[1].length} files)`:x.name,p,s);p.max=size;p.value=0;s.textContent='Waiting';$('list').append(li);
+ li.append(made?fill('[[{0} ({1} files)]]',x[0],x[1].length):x.name,p,s);p.max=size;p.value=0;s.textContent='[[Waiting]]';$('list').append(li);
  line=line.then(async()=>{if(made)f=await zip(...x,t=>s.textContent=t);p.max=f.size;await send(f,p,s)}).catch(e=>{s.className='bad';s.textContent=e.message;
-  const b=document.createElement('button');b.textContent='Try again';b.onclick=()=>{li.remove();add([x])};s.after(' ',b)})}}
+  const b=document.createElement('button');b.textContent='[[Try again]]';b.onclick=()=>{li.remove();add([x])};s.after(' ',b)})}}
 async function send(f,p,s){
  let at=-1,fails=0,t0=0,from=0;
  const tag=(f.lastModified||1).toString(36),q=`/book?name=${encodeURIComponent(f.name)}&size=${f.size}&tag=${tag}`;
@@ -29,15 +29,15 @@ async function send(f,p,s){
   try{
    r=await fetch(at<0?q:`${q}&at=${at}`,{method:at<0?'GET':'PUT',headers:{'X-Pin':$('pin').value.trim()},body:at<0?undefined:f.slice(at,at+PIECE)});
    t=await r.text()
-  }catch(e){if(++fails>30)throw Error('Lost the Switch. Is the upload screen still open?');
-   s.textContent='Reconnecting…';at=-1;await wait(Math.min(500*fails,3000));continue}
-  if(r.status==416){at=-1;if(++fails>30)throw Error('The upload keeps failing.');continue}
-  if(!r.ok)throw Error(t||'The Switch said no ('+r.status+').');
+  }catch(e){if(++fails>30)throw Error('[[Lost the Switch. Is the upload screen still open?]]');
+   s.textContent='[[Reconnecting…]]';at=-1;await wait(Math.min(500*fails,3000));continue}
+  if(r.status==416){at=-1;if(++fails>30)throw Error('[[The upload keeps failing.]]');continue}
+  if(!r.ok)throw Error(t||fill('[[The Switch said no ({0}).]]',r.status));
   if(at<0){t0=performance.now();from=+t}
   at=+t;fails=0;p.value=at;
   const sec=(performance.now()-t0)/1000,v=(at-from)/sec;
-  s.textContent=v>0?`${(at/1e6).toFixed(0)} of ${(f.size/1e6).toFixed(0)} MB, ${(v/1e6).toFixed(1)} MB/s, ${left((f.size-at)/v)} left`:''}
- p.value=f.size;s.textContent=ends(f.name,'zip')?'On the Switch. It shows up there in a moment.':'On the Switch'}
+  s.textContent=v>0?fill('[[{0} of {1} MB, {2} MB/s, {3} left]]',(at/1e6).toFixed(0),(f.size/1e6).toFixed(0),(v/1e6).toFixed(1),left((f.size-at)/v)):''}
+ p.value=f.size;s.textContent=ends(f.name,'zip')?'[[On the Switch. It shows up there in a moment.]]':'[[On the Switch]]'}
 // A folder of MP3s goes as one zip, made as it is sent: only the headers are new.
 const T=Uint32Array.from({length:256},(_,c)=>{for(let k=8;k--;)c=c&1?c>>>1^0xedb88320:c>>>1;return c}),
  ends=(n,...e)=>e.some(x=>n.toLowerCase().endsWith('.'+x)),disc=/^(cd|disc|disk|part)[ ._#-]*\d{1,3}$/i;
@@ -45,7 +45,7 @@ async function crc(f){let c=-1;for(let p=0;p<f.size;p+=PIECE)for(const b of new 
 async function zip(name,parts,say){
  const out=[],list=[];let at=0,size=0,when=0,n=0;
  for(const[path,f]of parts){
-  say(`Reading ${++n} of ${parts.length}`);
+  say(fill('[[Reading {0} of {1}]]',++n,parts.length));
   const s=new TextEncoder().encode(path),h=new DataView(new ArrayBuffer(46)),sum=await crc(f);
   h.setUint32(0,0x504b0102);h.setUint16(4,20,1);
   // What both headers have, from the version needed on.
@@ -53,7 +53,7 @@ async function zip(name,parts,say){
   h.setUint32(42,at,1);
   out.push(new Uint8Array([80,75,3,4]),h.buffer.slice(6,32),s,f);list.push(h.buffer,s);
   at+=30+s.length+f.size;size+=46+s.length;when=Math.max(when,f.lastModified)}
- if(at+size>0xffffffff)throw Error('Over 4 GB, which the SD card can\'t hold in one file.');
+ if(at+size>0xffffffff)throw Error('[[Over 4 GB, which the SD card can’t hold in one file.]]');
  const e=new DataView(new ArrayBuffer(22));
  e.setUint32(0,0x504b0506);e.setUint16(8,parts.length,1);e.setUint16(10,parts.length,1);e.setUint32(12,size,1);e.setUint32(16,at,1);
  return new File([...out,...list,e.buffer],name+'.zip',{lastModified:when})}
@@ -64,14 +64,14 @@ function sort(all){
  for(const[p,f]of all.sort((a,b)=>a[0].localeCompare(b[0],undefined,{numeric:true}))){
   if(p.split('/').some(x=>x[0]=='.'))continue;
   const h=home(p);
-  if(ends(p,'mp3')&&h)books.has(h)?books.get(h).push([p,f]):books.set(h,[[p,f]]);
+  if(ends(p,'mp3')&&h)books.has(h)?books.get(h).push([p,f]):books.set(h,[ [p,f] ]);
   else if(ends(p,'jpg','jpeg','png'))pics.push([h,p,f]);
   else if(ends(p,'m4b','m4a','mp3','zip'))one.push(f)}
  for(const[h,l]of books){
   if(l.length<2){one.push(l[0][1]);continue}
   for(const[g,p,f]of pics)if(g==h&&f.size<20e6)l.push([p,f]);
   one.push([h.split('/').pop(),l.map(([p,f])=>[p.slice(h.length+1),f])])}
- if(!one.length)alert('No audiobooks in there.');
+ if(!one.length)alert('[[No audiobooks in there.]]');
  add(one)}
 async function walk(e,path,to){
  if(e.isFile)return to.push([path+e.name,await new Promise((y,n)=>e.file(y,n))]);

@@ -10,7 +10,7 @@ almost entirely in Rust.
 **[Download](https://github.com/Red-Swingline/Marlow/releases/latest)**: put
 `marlow.nro` in `/switch/` on the SD card. You need a Switch that runs homebrew.
 
-> **First release.** It has been tested on one Switch so far. If something goes
+> **Young.** It has been tested on one Switch so far. If something goes
 > wrong, please [open an issue](https://github.com/Red-Swingline/Marlow/issues).
 
 ## What it does
@@ -40,6 +40,7 @@ almost entirely in Rust.
 - Sorts your books by recent, title, author or series, and searches them
 - Deletes books you've finished with, after asking
 - Buttons or touch, and the buttons on Bluetooth headphones (see below)
+- In English, Spanish, Brazilian Portuguese, French, German and Italian
 
 ![The library](docs/library.png)
 
@@ -84,7 +85,7 @@ player:
 | Y | Sleep timer |
 | X | Screen off; any button wakes it |
 | − | Chapters; L / R there for bookmarks |
-| Up | Options: volume boost, night timer, next in series, about this book |
+| Up | Options: volume boost, night timer, next in series, language, about this book |
 | Down | Bookmark this place; just after a jump, go back to where you were |
 | B | Library |
 
@@ -108,6 +109,14 @@ server runs only while the Add books screen is open, needs the PIN shown there,
 and can only add books to the audiobook folder.
 
 If you start the homebrew menu from the Album, pressing HOME closes Marlow.
+
+### Languages
+
+Marlow speaks the Switch's language if it is one of the six above, and English
+otherwise. To pick another, press Up while listening and change Language. The
+upload page follows along. No native speaker has checked the translations yet;
+if something reads badly, please open an issue or fix the line in
+[`core/src/tongue.rs`](core/src/tongue.rs).
 
 ### Buttons on Bluetooth headphones
 

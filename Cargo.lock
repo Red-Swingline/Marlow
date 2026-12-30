@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aac"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "lazy_static",
  "libm",
@@ -92,7 +92,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "marlow-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aac",
  "ab_glyph",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "marlow-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "marlow-core",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "marlow-pc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aac",
  "marlow-core",
@@ -142,7 +142,7 @@ dependencies = [
 
 [[package]]
 name = "mp3"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aac",
  "lazy_static",

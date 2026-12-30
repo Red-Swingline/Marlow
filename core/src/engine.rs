@@ -12,11 +12,12 @@ use crate::{
     meta::{self, Found},
     shelf::{self, Card, Looked},
     stretch::{Stretch, HOP},
+    tongue::Tongue,
     web::{Conn, Server, Store},
     Host,
 };
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use spin::{mutex::spin::SpinMutex, relax::RelaxStrategy, Once};
 
 /// How a thread naps while another holds a lock. On the Switch a thread that
@@ -46,6 +47,8 @@ pub struct Shared {
     pub speed: AtomicU32,
     /// How much louder, in dB.
     pub boost: AtomicU32,
+    /// The language on the screen, for the upload page.
+    pub tongue: AtomicU8,
     /// Time left in output samples, or NO_TIMER or CHAPTER_END.
     pub sleep: AtomicI64,
     /// Between the feeder and the sound thread; also which book is open.
@@ -579,6 +582,7 @@ pub fn serve<H: Host>(s: &Shared, host: &H, net: &mut impl Net, mut store: impl 
     let mut buf = vec![0u8; 1 << 20];
     while s.web_on.load(Relaxed) && !s.quit.load(Relaxed) {
         if let Some(mut c) = net.next() {
+            server.tongue = Tongue(s.tongue.load(Relaxed));
             server.handle(&mut c, &mut Watch(store(), s), &mut buf);
             if server.locked() {
                 server = new_pin();

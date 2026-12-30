@@ -158,6 +158,7 @@ impl Store for Folder {
 fn serve(folder: &str) {
     let l = std::net::TcpListener::bind("127.0.0.1:18734").unwrap();
     let mut s = Server::new("123456".into());
+    s.tongue = marlow_core::tongue::Tongue::from_code(&std::env::var("MARLOW_LANG").unwrap_or_default());
     let mut buf = vec![0; 1 << 20];
     let host = Arc::new(crate::Pc::new(folder.into(), std::env::temp_dir()));
     for c in l.incoming().flatten() {

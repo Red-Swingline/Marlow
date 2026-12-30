@@ -1,5 +1,8 @@
 //! What can be set, bookmarks, and Atmosphere's settings file.
-use crate::Host;
+use crate::{
+    tongue::{Tongue, NAMES},
+    Host,
+};
 use alloc::{format, string::String, vec::Vec};
 
 /// Minutes for the night's sleep timer; END is the end of the chapter.
@@ -15,10 +18,12 @@ pub struct Options {
     pub to: u32,
     /// Go on with the next book of a series.
     pub next: bool,
+    /// One of the languages, from 1; 0 is the system's.
+    pub tongue: u32,
 }
 impl Default for Options {
     fn default() -> Self {
-        Options { night: 0, from: 21, to: 6, next: true }
+        Options { night: 0, from: 21, to: 6, next: true, tongue: 0 }
     }
 }
 impl Options {
@@ -34,13 +39,17 @@ impl Options {
                 "from" if v < 24 => o.from = v,
                 "to" if v < 24 => o.to = v,
                 "next" => o.next = v != 0,
+                "language" if v as usize <= NAMES.len() => o.tongue = v,
                 _ => {}
             }
         }
         o
     }
     pub fn text(&self) -> String {
-        format!("night={}\nfrom={}\nto={}\nnext={}\n", self.night, self.from, self.to, self.next as u32)
+        format!("night={}\nfrom={}\nto={}\nnext={}\nlanguage={}\n", self.night, self.from, self.to, self.next as u32, self.tongue)
+    }
+    pub fn tongue(&self, system: Tongue) -> Tongue {
+        self.tongue.checked_sub(1).map_or(system, |t| Tongue(t as u8))
     }
     /// Whether it is night, at so many minutes after midnight.
     pub fn is_night(&self, minutes: u32) -> bool {
