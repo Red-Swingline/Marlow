@@ -43,6 +43,8 @@ almost entirely in Rust.
 
 ![The library](docs/library.png)
 
+![Adding books over Wi-Fi: a code to scan, and three books arriving](docs/upload.png)
+
 | | |
 |---|---|
 | ![Books in their series](docs/series.png) | ![The end of a book, and a countdown to the next in the series](docs/next.png) |
