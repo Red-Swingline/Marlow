@@ -915,11 +915,16 @@ fn a_book_ends_and_the_next_begins() {
     assert_eq!((b.app.screen, b.playing()), (Screen::Done, false));
     b.press(DOWN); b.press(A);
     assert_eq!(b.app.screen, Screen::Delete);
+    // Back is back to the choices.
+    b.press(B); b.wait(1.0);
+    assert_eq!((b.app.screen, b.playing()), (Screen::Done, false));
+    b.press(DOWN); b.press(DOWN); b.press(A);
+    assert_eq!(b.app.screen, Screen::Delete);
+    // Deleted, the series goes on.
     b.press(RIGHT); b.press(A); b.wait(1.0);
-    assert_eq!((b.app.screen, b.d.0.lock().unwrap().contains_key("2.mp3")), (Screen::Library, false));
+    assert!(!b.d.0.lock().unwrap().contains_key("2.mp3"));
+    assert_eq!((b.open(), b.app.screen, b.playing()), ("3.mp3".into(), Screen::Player, true));
     // The last one has nothing after it, and nothing starts.
-    b.press(A);
-    while b.open() != "3.mp3" { b.press(B); b.press(RIGHT); b.press(A) }
     b.to_end();
     b.wait(20.0);
     assert_eq!((b.app.screen, b.playing()), (Screen::Done, false));
@@ -1038,4 +1043,42 @@ fn bookmarks_are_kept_and_found() {
     assert_eq!(saved(&b), all[1..]);
     b.press(Y);
     assert_eq!(saved(&b).len(), 2);
+}
+
+#[test]
+fn keeping_or_deleting_a_finished_book() {
+    use crate::{options::Options, ui::*, Host};
+    for (auto, delete) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut b = Bench::new(series_books());
+        b.d.save(Options::FILE, Options { next: auto, ..Options::default() }.text().as_bytes());
+        b.app = App::new(&b.d, &b.s);
+        b.wait(0.5);
+        b.press(A);
+        b.to_end();
+        b.press(DOWN); b.press(DOWN); b.press(A);
+        assert_eq!(b.app.screen, Screen::Delete);
+        if delete { b.press(RIGHT) }
+        b.press(A); b.wait(2.0);
+        assert_eq!(b.d.0.lock().unwrap().contains_key("1.mp3"), !delete);
+        assert_eq!(b.playing(), auto);
+        assert_eq!(b.app.screen, if auto { Screen::Player } else { Screen::Library });
+        if auto { assert_eq!(b.open(), "2.mp3") } else { b.press(A); b.wait(1.0); assert_eq!(b.open(), "2.mp3") }
+    }
+}
+#[test]
+fn a_short_book_is_not_finished_halfway() {
+    use crate::ui::*;
+    let books = series_books().into_iter().map(|(n, mut b)| { b.truncate(b.len() / 4); (n, b) }).collect();
+    let mut b = Bench::new(books);
+    let has = |b: &Bench| b.s.now().unwrap().length / b.s.now().unwrap().rate as u64;
+    b.press(A);
+    b.press(B); b.press(RIGHT); b.press(A); // a taste of the second
+    assert_eq!(b.open(), "2.mp3");
+    assert!((20..35).contains(&has(&b)), "{}", has(&b));
+    b.wait(15.0);
+    b.press(B);
+    while b.open() != "1.mp3" { b.press(RIGHT); b.press(A); if b.open() != "1.mp3" { b.press(B) } }
+    b.to_end();
+    b.wait(16.0);
+    assert_eq!((b.open(), b.playing()), ("2.mp3".into(), true));
 }

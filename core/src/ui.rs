@@ -347,7 +347,9 @@ impl App {
     fn note_place(&mut self, s: &Shared) {
         let Some(now) = s.now().filter(|n| n.name == self.open) else { return };
         let (at, speed, boost) = (s.at.load(Relaxed).min(now.length), s.speed.load(Relaxed), s.boost.load(Relaxed));
-        let done = s.ended.load(Relaxed) || at + 20 * now.rate as u64 >= now.length;
+        // The last seconds don't matter; of a very short one, fewer.
+        let rest = (20 * now.rate as u64).min(now.length / 20);
+        let done = s.ended.load(Relaxed) || at + rest >= now.length;
         if let Some(p) = self.places.iter_mut().find(|p| p.name == self.open) {
             let new = Place { at, speed, boost, done, length: now.length, rate: now.rate, ..p.clone() };
             if new != *p {
@@ -486,6 +488,16 @@ impl App {
         self.start(s, &next.name);
         if new {
             s.boost.store(boost, Relaxed);
+        }
+    }
+
+    /// After the question about deleting: with the series, if there is more.
+    fn go_on(&mut self, s: &Shared) {
+        let next = self.finished.as_ref().filter(|_| self.offering).and_then(|f| f.next.clone());
+        match next.filter(|n| self.card(&n.name).is_some()) {
+            Some(_) if self.options.next => self.play_next(s),
+            Some(_) => self.leave(),
+            None => self.go(Screen::Library),
         }
     }
 
@@ -742,9 +754,11 @@ impl App {
                         self.open = String::new();
                     }
                     s.erase(&name, close);
-                    self.go(Screen::Library);
+                    self.go_on(s);
                 }
-                A | B if self.offering => self.go(Screen::Library),
+                // Asked at the end of the book: back means back to that.
+                B if self.offering && self.finished.is_some() => self.go(Screen::Done),
+                A | B if self.offering => self.go_on(s),
                 A | B => (self.screen, self.pick) = (Screen::Details, 0),
                 _ => {}
             },
@@ -1773,6 +1787,8 @@ impl App {
             let t = if counting { format!("{} starts in {left} s. Press any button to stay here.", n.series) } else { format!("Next: {}", n.series) };
             let t = c.clip(Face::Plain, 23.0, &t, room);
             c.text(Face::Plain, 23.0, x, y + 8.0, DIM, &t);
+        } else if !card.series.is_empty() {
+            c.text(Face::Plain, 23.0, x, y + 8.0, DIM, "There is no later book of this series here to go on with.");
         }
         for (i, a) in all.iter().enumerate() {
             let t = match a {
