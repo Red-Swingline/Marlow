@@ -1783,10 +1783,29 @@ impl App {
             y += 34.0;
         }
         if let Some(n) = &next {
-            let left = (PAUSE.saturating_sub(self.now - at) + 999_999) / 1_000_000;
-            let t = if counting { format!("{} starts in {left} s. Press any button to stay here.", n.series) } else { format!("Next: {}", n.series) };
-            let t = c.clip(Face::Plain, 23.0, &t, room);
-            c.text(Face::Plain, 23.0, x, y + 8.0, DIM, &t);
+            let t = c.clip(Face::Bold, 24.0, &format!("Next: {}", n.title), room);
+            c.text(Face::Bold, 24.0, x, y + 8.0, INK, &t);
+            let t = if counting { "It starts by itself. Press any button to stop that." } else { "It waits for you." };
+            c.text(Face::Plain, 23.0, x, y + 40.0, DIM, t);
+            if counting {
+                // A ring that empties around the seconds.
+                let left = PAUSE.saturating_sub(self.now - at);
+                let (mx, my, part) = (250.0, 488.0, left as f32 / PAUSE as f32);
+                let mut ring = |part: f32, color| {
+                    let at = |i: f32, r: f32| {
+                        let a = core::f32::consts::TAU * i.min(part * 72.0) / 72.0;
+                        (mx - r * libm::sinf(a), my - r * libm::cosf(a))
+                    };
+                    for i in 0..libm::ceilf(part * 72.0) as i32 {
+                        let (i, j) = (i as f32, i as f32 + 1.0);
+                        c.shape(&[at(i, 78.0), at(j, 78.0), at(j, 90.0), at(i, 90.0)], color);
+                    }
+                };
+                ring(1.0, FAINT);
+                ring(part, LAMP);
+                let t = format!("{}", left.div_ceil(1_000_000));
+                c.text(Face::Bold, 96.0, mx - c.width(Face::Bold, 96.0, &t) / 2.0, my + 34.0, LAMP, &t);
+            }
         } else if !card.series.is_empty() {
             c.text(Face::Plain, 23.0, x, y + 8.0, DIM, "There is no later book of this series here to go on with.");
         }
