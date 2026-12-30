@@ -499,3 +499,55 @@ fn a_tap_on_a_book_that_just_went_is_harmless() {
     app.frame(&s, &d, &Input::default());
     app.frame(&s, &d, &Input::default());
 }
+
+#[test]
+fn the_library_in_every_order() {
+    use crate::{order::*, shelf::*};
+    use std::sync::Arc;
+    let card = |title: &str, author: &str, series: &str| Arc::new(Card { name: format!("{title}.{author}"), title: title.into(), author: author.into(), series: series.into(), narrator: "Ray Porter".into(), ..Card::default() });
+    let all = [
+        card("The Widow", "John Grisham", ""),
+        card("Heaven's River", "Dennis E. Taylor", "Bobiverse, Book 4"),
+        card("Not Till We Are Lost", "Dennis E. Taylor", "Bobiverse, Book 5"),
+        card("We Are Legion", "Dennis E. Taylor, Someone Else", "Bobiverse, Book 1"),
+        card("Roadkill", "Dennis E. Taylor", ""),
+        card("Interlude", "Dennis E. Taylor", "Bobiverse, Book 10"),
+        card("1984", "", ""),
+        card("École", "Zoé Ångström", ""),
+        card("A Zebra", "Kurt Vonnegut Jr.", ""),
+    ];
+    let place = |i: usize, turn| Place { name: all[i].name.clone(), at: 1, length: 9, rate: 1, speed: 100, done: false, turn };
+    let places = [place(4, 1), place(0, 2)];
+    let show = |by, words: &str| arrange(&all, &places, by, words);
+    let titles = |s: &Shelves| s.books.iter().map(|c| c.title.clone()).collect::<Vec<_>>();
+    let heads = |s: &Shelves| s.rows.iter().filter_map(|r| r.head.clone()).collect::<Vec<_>>();
+    assert_eq!(titles(&show(By::Recent, ""))[..3], ["The Widow", "Roadkill", "1984"]);
+    let t = show(By::Title, "");
+    assert_eq!(titles(&t), ["1984", "École", "Heaven's River", "Interlude", "Not Till We Are Lost", "Roadkill", "We Are Legion", "The Widow", "A Zebra"]);
+    assert_eq!(t.marks.iter().map(|m| &m.1[..]).collect::<String>(), "#EHINRWZ");
+    assert!(heads(&t).is_empty());
+    let a = show(By::Author, "");
+    assert_eq!(heads(&a), ["Zoé Ångström", "John Grisham", "Dennis E. Taylor", "Kurt Vonnegut Jr.", "No author"]);
+    assert_eq!(titles(&a)[2..7], ["We Are Legion", "Heaven's River", "Not Till We Are Lost", "Interlude", "Roadkill"]);
+    assert_eq!(heads(&show(By::Series, "")), ["Bobiverse", "Not in a series"]);
+    // Searching: any order, any case, no accents needed, narrators too.
+    for (words, n) in [("taylor LOST", 1), ("angstrom", 1), ("ecole", 1), ("heavens", 1), ("ray porter", 9), ("bobiverse 1", 2), ("zzz", 0), ("…", 9), ("", 9)] {
+        assert_eq!(show(By::Title, words).books.len(), n, "{words}");
+    }
+    // Moving about always lands on a book, and every book can be reached.
+    let many: Vec<_> = (0..57).map(|i| card(&format!("{} {i}", ["Ash", "Birch", "Cedar", "Oak"][i % 4]), &format!("A B{}", i % 9 / (1 + i % 3)), if i % 5 == 0 { "" } else { "S, Book 1.5" })).collect();
+    for by in By::ALL {
+        for words in ["", "ash", "none of them"] {
+            let s = arrange(&many, &[], by, words);
+            let n = s.books.len();
+            assert_eq!(s.rows.iter().map(|r| r.count).sum::<usize>(), n);
+            assert!(s.rows.iter().all(|r| (1..=COLS).contains(&r.count) && s.row(r.first + r.count - 1) == s.row(r.first)));
+            assert!(s.rows.windows(2).all(|r| r[0].first + r[0].count == r[1].first && r[1].y >= r[0].y + ROW));
+            for i in 0..n {
+                assert!([1, -1, 5, -5, 1000, -1000].iter().all(|r| s.down(i, *r) < n));
+                assert!(s.skip(i, true) < n && s.skip(i, true) >= i && s.skip(i, false) <= i);
+            }
+            assert_eq!((s.down(0, 1), s.skip(0, true), s.skip(0, false)).2, 0);
+        }
+    }
+}

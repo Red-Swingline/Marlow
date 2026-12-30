@@ -4,6 +4,7 @@ use crate::{
     draw::*,
     engine::*,
     meta::{self, Found},
+    order::{self, By, Shelves, HEAD, ROW},
     shelf::{self, Card, Looked, Place, COVER},
     Host,
 };
@@ -34,12 +35,12 @@ const FAINT: Rgba = rgb(0x33406a);
 const LAMP: Rgba = rgb(0xffc35a);
 const WARN: Rgba = rgb(0xff9a86);
 
+/// Remembers how the library was laid out.
+const VIEW: &str = "shelf.txt";
 /// Covers kept ready to draw.
 pub const SLOTS: usize = 30;
-const COLS: usize = 4;
 const CELL: f32 = 180.0;
 const PITCH: f32 = 204.0;
-const ROW: f32 = 246.0;
 const GRID_X: f32 = 432.0;
 const GRID_Y: f32 = 112.0;
 const ROAD: f32 = 556.0;
@@ -71,6 +72,8 @@ pub enum Screen {
 enum Act {
     Key(u32),
     Item(usize),
+    /// A way to lay out the library.
+    Tab(By),
     Road,
 }
 
@@ -100,6 +103,13 @@ pub struct App {
     saved_at: u64,
     unsaved: bool,
     cards: Vec<Arc<Card>>,
+    /// What the library shows of them; `focus` is a place in it.
+    shelves: Shelves,
+    by: By,
+    /// Only books with these words, unless empty.
+    only: String,
+    /// A big letter that shows for a moment.
+    big: Option<(String, u64)>,
     focus: usize,
     scroll: f32,
     open: String,
@@ -143,6 +153,10 @@ fn long(seconds: u64) -> String {
 fn bytes(n: u64) -> String {
     if n >= 1_000_000_000 { format!("{:.1} GB", n as f64 / 1e9) } else { format!("{} MB", (n / 1_000_000).max(1)) }
 }
+/// The same book as another kind of file.
+fn twins(a: &Card, b: &Card) -> bool {
+    a.title == b.title && a.kind() != b.kind()
+}
 /// Steady nonsense from a number, 0 to 1.
 fn dice(n: u32) -> f32 {
     let mut x = n.wrapping_mul(0x9e3779b9) ^ 0x5bd1e995;
@@ -165,6 +179,10 @@ impl App {
             saved_at: 0,
             unsaved: false,
             cards: vec![],
+            shelves: Shelves::default(),
+            by: host.load(VIEW).and_then(|b| By::ALL.into_iter().find(|v| v.name().as_bytes() == b)).unwrap_or_default(),
+            only: String::new(),
+            big: None,
             focus: 0,
             scroll: 0.0,
             open: String::new(),
@@ -202,7 +220,14 @@ impl App {
 
     /// Someone finished typing; None if they changed their mind.
     pub fn typed(&mut self, s: &Shared, words: Option<String>) {
-        if let Some(w) = words.map(|w| String::from(w.trim())).filter(|w| !w.is_empty()) {
+        let words = words.map(|w| String::from(w.trim()));
+        if self.screen == Screen::Library {
+            if let Some(w) = words {
+                self.only = w;
+                self.arrange();
+                self.focus = 0;
+            }
+        } else if let Some(w) = words.filter(|w| !w.is_empty()) {
             self.search(s, w);
         }
         self.moved = self.now;
@@ -246,17 +271,27 @@ impl App {
         host.save(shelf::PLACES, &shelf::write_places(&self.places));
     }
 
-    fn sort(&mut self) {
-        let keep = self.cards.get(self.focus).map(|c| c.name.clone());
-        let mut v: Vec<_> = self.cards.drain(..)
-            .map(|c| {
-                let turn = self.places.iter().find(|p| p.name == c.name).map_or(0, |p| p.turn);
-                (core::cmp::Reverse(turn), c.title.to_lowercase(), c)
-            })
-            .collect();
-        v.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-        self.cards = v.into_iter().map(|x| x.2).collect();
-        self.focus = keep.and_then(|k| self.cards.iter().position(|c| c.name == k)).unwrap_or(0);
+    /// Lays the library out again, staying on the same book.
+    fn arrange(&mut self) {
+        let keep = self.shelves.books.get(self.focus).map(|c| c.name.clone());
+        self.shelves = order::arrange(&self.cards, &self.places, self.by, &self.only);
+        self.focus = keep.and_then(|k| self.find_book(&k)).unwrap_or(0);
+        self.acts.clear(); // what was drawn may not be there any more
+        self.moved = self.now;
+    }
+    fn find_book(&self, name: &str) -> Option<usize> {
+        self.shelves.books.iter().position(|c| c.name == name)
+    }
+    fn view(&mut self, host: &impl Host, by: By) {
+        if by != self.by {
+            self.by = by;
+            host.save(VIEW, by.name().as_bytes());
+            self.arrange();
+            // Series are what was asked for, so not among the books without.
+            if by == By::Series && self.shelves.books.get(self.focus).is_some_and(|c| c.series.is_empty()) {
+                self.focus = 0;
+            }
+        }
     }
 
     fn start(&mut self, s: &Shared, name: &str) {
@@ -293,10 +328,8 @@ impl App {
         if to == Screen::Library {
             // Forget which one was picked: the current book is first again.
             if self.screen == Screen::Player {
-                self.focus = 0;
-                let open = self.open.clone();
-                self.sort();
-                self.focus = self.cards.iter().position(|c| c.name == open).unwrap_or(0);
+                self.arrange();
+                self.focus = self.find_book(&self.open).unwrap_or(0);
             }
         }
         (self.screen, self.pick, self.lines, self.scroll) = (to, 0, 0, 0.0);
@@ -337,13 +370,27 @@ impl App {
         let step = |n: usize, len: usize, down: bool| if down { (n + 1).min(len.saturating_sub(1)) } else { n.saturating_sub(1) };
         match self.screen {
             Screen::Library => {
-                let n = self.cards.len();
-                let name = self.cards.get(self.focus).map(|c| c.name.clone());
+                let n = self.shelves.books.len();
+                let name = self.shelves.books.get(self.focus).map(|c| c.name.clone());
                 match k {
                     LEFT => self.focus = step(self.focus, n, false),
                     RIGHT => self.focus = step(self.focus, n, true),
-                    UP if self.focus >= COLS => self.focus -= COLS,
-                    DOWN if self.focus / COLS < n.saturating_sub(1) / COLS => self.focus = (self.focus + COLS).min(n - 1),
+                    UP | DOWN => self.focus = self.shelves.down(self.focus, if k == DOWN { 1 } else { -1 }),
+                    ZL | ZR => {
+                        self.focus = self.shelves.skip(self.focus, k == ZR);
+                        if self.by == By::Title && n > 0 {
+                            self.big = Some((self.shelves.mark(self.focus).into(), self.now));
+                        }
+                    }
+                    L | R => {
+                        let to = (self.by as usize + if k == R { 1 } else { By::ALL.len() - 1 }) % By::ALL.len();
+                        self.view(host, By::ALL[to]);
+                    }
+                    MINUS => self.ask = Some(("Title, author, narrator or series".into(), self.only.clone())),
+                    B if !self.only.is_empty() => {
+                        self.only.clear();
+                        self.arrange();
+                    }
                     A => if let Some(n) = name { self.start(s, &n) },
                     X => if let Some(n) = name { self.details(&n, Screen::Library) },
                     Y => {
@@ -466,6 +513,7 @@ impl App {
             (Act::Item(i), Screen::Library) if i != self.focus => self.focus = i,
             (Act::Item(i), Screen::Find | Screen::Delete) if i != self.pick => self.pick = i,
             (Act::Item(i), Screen::Chapters) => { self.pick = i; self.press(s, host, A) }
+            (Act::Tab(by), _) => self.view(host, by),
             (Act::Item(_), _) => self.press(s, host, A),
             (Act::Road, _) => {}
         }
@@ -543,10 +591,7 @@ impl App {
         if rows != 0 {
             self.scroll -= rows as f32 * row;
             match self.screen {
-                Screen::Library => {
-                    let to = self.focus as i32 + rows * COLS as i32;
-                    self.focus = to.clamp(0, (self.cards.len() as i32 - 1).max(0)) as usize;
-                }
+                Screen::Library => self.focus = self.shelves.down(self.focus, rows),
                 Screen::Delete => {}
                 _ => self.pick = (self.pick as i32 + rows).max(0) as usize,
             }
@@ -565,12 +610,9 @@ impl App {
             let new = (!same).then(|| all.clone());
             drop(all);
             if let Some(new) = new {
-                self.acts.clear(); // what was drawn may not be there any more
                 let first = self.cards.is_empty();
-                let keep = self.cards.get(self.focus).map(|c| c.name.clone());
                 (self.cards, self.seen) = (new.clone(), new);
-                self.focus = keep.and_then(|k| self.cards.iter().position(|c| c.name == k)).unwrap_or(0);
-                self.sort();
+                self.arrange();
                 if first {
                     self.focus = 0;
                 }
@@ -674,7 +716,7 @@ impl App {
         });
         // The newest on screen has the longest to be looked at. Of those that
         // came together, the first in the library goes first.
-        let cards = &self.cards;
+        let cards = &self.shelves.books;
         want.sort_by_cached_key(|n| {
             let (soon, since) = slots.iter().find(|e| e.name == *n).map_or((true, 0), |e| (e.soon, e.since));
             (!soon, since, core::cmp::Reverse(cards.iter().position(|c| c.name == *n)))
@@ -801,8 +843,7 @@ impl App {
     // ---- screens
 
     fn library(&mut self, s: &Shared) {
-        let n = self.cards.len();
-        if n == 0 {
+        if self.cards.is_empty() {
             self.scene(0.12, &[], false, 0.0);
             let c = &mut self.canvas;
             c.text(Face::Title, 60.0, 100.0, 190.0, INK, "Marlow");
@@ -811,15 +852,27 @@ impl App {
             c.text(Face::Plain, 26.0, 100.0, 330.0, INK, t);
             return self.hints(&[("Y", "Add books", Y), ("+", "Quit", PLUS)]);
         }
-        let row = self.focus / COLS;
-        let last = (n - 1) / COLS;
-        let want = row.saturating_sub(1).min(last.saturating_sub(1)) as f32 * ROW;
+        let (cards, rows) = (self.shelves.books.clone(), self.shelves.rows.clone());
+        // Keeps the row before in sight, and ends with the last two.
+        let top = |r: usize| rows.get(r).map_or(0.0, |x| x.y - if x.head.is_some() { HEAD } else { 0.0 });
+        let row = self.shelves.row(self.focus);
+        let want = (top(row) - ROW).min(top(rows.len().saturating_sub(1)) - ROW).max(0.0);
         let t = if self.touching.is_some() { want } else { self.scroll };
         self.scroll = t + (want - t) * 0.22;
         if libm::fabsf(want - self.scroll) < 0.5 { self.scroll = want } else { self.moved = self.now }
-        let cards = self.cards.clone();
-        for (i, card) in cards.iter().enumerate() {
-            let (x, y) = (GRID_X + (i % COLS) as f32 * PITCH, GRID_Y + (i / COLS) as f32 * ROW - self.scroll);
+        let from_top = GRID_Y - self.scroll;
+        for r in &rows {
+            if let (Some(h), true) = (&r.head, (-ROW..H + ROW).contains(&(from_top + r.y))) {
+                let c = &mut self.canvas;
+                let y = from_top + r.y - 18.0;
+                let a = ((y - 96.0) / 16.0).clamp(0.0, 1.0); // gone before it slips under the tabs
+                let t = c.clip(Face::Title, 24.0, h, 640.0);
+                let x = c.text(Face::Title, 24.0, GRID_X, y, alpha(INK, a), &t);
+                c.rect(x + 16.0, y - 8.0, (W - 60.0 - x - 16.0).max(0.0), 1.0, alpha(FAINT, a));
+            }
+        }
+        for (i, r, card) in rows.iter().flat_map(|r| (r.first..r.first + r.count).map(move |i| (i, r))).map(|(i, r)| (i, r, &cards[i])) {
+            let (x, y) = (GRID_X + (i - r.first) as f32 * PITCH, from_top + r.y);
             if y < -ROW || y > H {
                 if y > -2.0 * ROW && y < H + ROW {
                     self.slot(s, card, true); // one row ahead
@@ -832,7 +885,7 @@ impl App {
             }
             self.cover(s, card, x, y, CELL, if card.problem.is_some() { 0.45 } else { 1.0 });
             let (_, f) = self.left(card);
-            let twin = cards.iter().any(|o| o.name != card.name && o.title == card.title);
+            let twin = self.cards.iter().any(|o| twins(o, card));
             let c = &mut self.canvas;
             if twin {
                 let (t, w) = (card.kind(), c.width(Face::Bold, 16.0, &card.kind()) + 18.0);
@@ -858,7 +911,27 @@ impl App {
 
         c.text(Face::Title, 40.0, 60.0, 68.0, INK, "Marlow");
         self.battery();
-        let card = cards[self.focus].clone();
+        self.tabs(cards.len());
+        if let Some((t, at)) = &self.big {
+            let age = (self.now - at) as f32 / 1e6;
+            let (t, a) = (t.clone(), ((0.9 - age) * 4.0).clamp(0.0, 1.0));
+            if a > 0.0 {
+                let c = &mut self.canvas;
+                let x = GRID_X + (3.0 * PITCH + CELL) / 2.0;
+                c.round(x - 70.0, 290.0, 140.0, 140.0, 28.0, alpha(NIGHT, 0.9 * a));
+                c.text(Face::Title, 84.0, x - c.width(Face::Title, 84.0, &t) / 2.0, 389.0, alpha(LAMP, a), &t);
+                self.moved = self.now;
+            } else {
+                self.big = None;
+            }
+        }
+        let Some(card) = cards.get(self.focus).cloned() else {
+            let c = &mut self.canvas;
+            let t = c.clip(Face::Title, 34.0, &format!("Nothing here matches “{}”.", self.only), 780.0);
+            c.text(Face::Title, 34.0, GRID_X, 190.0, INK, &t);
+            c.text(Face::Plain, 23.0, GRID_X, 230.0, DIM, "It looks in titles, authors, narrators and series.");
+            return self.hints(&[("−", "Search again", MINUS), ("B", "Show all", B), ("Y", "Add books", Y), ("+", "Quit", PLUS)]);
+        };
         self.cover(s, &card, 60.0, 112.0, 312.0, 1.0);
         let (left, _) = self.left(&card);
         let c = &mut self.canvas;
@@ -878,12 +951,46 @@ impl App {
         let x = 60.0 + c.width(Face::Bold, 24.0, &left) + 16.0;
         c.text(Face::Plain, 19.0, x, y + 7.0, DIM, &card.kind());
         let started = self.place(&card.name).is_some_and(|p| p.at > 0 && !p.done);
-        let mut h = vec![("A", if started { "Carry on" } else { "Listen" }, A), ("X", "Details", X), ("Y", "Add books", Y)];
-        if !self.open.is_empty() {
+        let mut h = vec![("A", if started { "Carry on" } else { "Listen" }, A), ("X", "Details", X), ("−", "Search", MINUS), ("Y", "Add books", Y)];
+        match self.by {
+            By::Recent => {}
+            By::Title => h.extend([("ZL", "", ZL), ("ZR", "Letter", ZR)]),
+            by => h.extend([("ZL", "", ZL), ("ZR", by.name(), ZR)]),
+        }
+        if !self.only.is_empty() {
+            h.push(("B", "Show all", B));
+        } else if !self.open.is_empty() {
             h.push(("B", if s.play.load(Relaxed) { "Now playing" } else { "Back to the book" }, B));
         }
         h.push(("+", "Quit", PLUS));
         self.hints(&h);
+    }
+
+    /// The ways to lay out the library, and what is being searched for.
+    fn tabs(&mut self, n: usize) {
+        let c = &mut self.canvas;
+        let mut x = GRID_X;
+        let key = |c: &mut Canvas, x: f32, k: &str| {
+            c.round(x, 42.0, 28.0, 26.0, 8.0, FAINT);
+            c.text(Face::Bold, 16.0, x + 14.0 - c.width(Face::Bold, 16.0, k) / 2.0, 61.0, INK, k);
+        };
+        key(c, x, "L");
+        x += 40.0;
+        for by in By::ALL {
+            let (on, w) = (by == self.by, c.width(Face::Bold, 20.0, by.name()) + 28.0);
+            if on {
+                c.round(x, 38.0, w, 34.0, 17.0, LAMP);
+            }
+            c.text(Face::Bold, 20.0, x + 14.0, 62.0, if on { NIGHT } else { DIM }, by.name());
+            self.acts.push(([x, 20.0, w, 64.0], Act::Tab(by)));
+            x += w + 4.0;
+        }
+        key(c, x + 8.0, "R");
+        if !self.only.is_empty() {
+            let t = c.clip(Face::Plain, 20.0, &format!("“{}”", self.only), 190.0);
+            let x = c.text(Face::Plain, 20.0, x + 62.0, 62.0, INK, &t);
+            c.text(Face::Plain, 20.0, x + 10.0, 62.0, DIM, &format!("{n}"));
+        }
     }
 
     /// The drive home: hills, a road with a post for each chapter, the car
@@ -1128,7 +1235,7 @@ impl App {
     fn delete(&mut self, s: &Shared) {
         let Some(card) = self.card(&self.about).cloned() else { return self.go(Screen::Library) };
         self.cover(s, &card, 100.0, 80.0, 300.0, 1.0);
-        let twin = self.cards.iter().find(|o| o.name != card.name && o.title == card.title).map(|o| o.kind());
+        let twin = self.cards.iter().find(|o| twins(o, &card)).map(|o| o.kind());
         let pick = self.pick;
         let (x, room) = (450.0, W - 450.0 - 100.0);
         let c = &mut self.canvas;

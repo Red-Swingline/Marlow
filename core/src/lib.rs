@@ -9,6 +9,7 @@ pub mod feed;
 pub mod m4b;
 pub mod meta;
 pub mod mpeg;
+pub mod order;
 pub mod player;
 pub mod shelf;
 pub mod stretch;

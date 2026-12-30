@@ -24,6 +24,7 @@ almost entirely in Rust.
 - Speed from 0.5 to 3 times without changing the voice's pitch
 - A sleep timer that fades out, or stops at the end of the chapter
 - Keeps playing with the screen off
+- Sorts your books by recent, title, author or series, and searches them
 - Deletes books you've finished with, after asking
 - Buttons or touch
 
@@ -62,6 +63,19 @@ player:
 | − | Chapters |
 | Up | About this book |
 | B | Library |
+
+In the library:
+
+| | |
+|---|---|
+| A | Listen |
+| L / R | Recent, title, author or series |
+| ZL / ZR | Skip to the next letter, author or series |
+| − | Search |
+| X | Details, and delete |
+| Y | Add books |
+| B | Back to the book |
+| + | Quit |
 
 Uploads are not encrypted, so use them at home and not on public Wi-Fi. The
 server runs only while the Add books screen is open, needs the PIN shown there,
