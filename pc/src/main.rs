@@ -268,13 +268,15 @@ fn tour(app: &mut App, s: &Shared, host: &Pc, show: &mut Show, out: &std::path::
         (0, 1, "loading"), (0, 500, "library"), (RIGHT, 40, "library-next"), (X, 60, "details"), (X, 20, "delete"), (RIGHT, 20, "delete-yes"), (B, 5, ""), (DOWN, 20, "details-down"), (Y, 260, "find"), (B, 10, ""), (B, 10, ""),
         (LEFT, 10, ""), (A, 60, "player-start"), (R, 30, ""), (R, 30, ""), (R, 30, ""), (R, 30, ""), (ZR, 30, ""), (ZR, 30, ""), (Y, 90, "player"),
         (MINUS, 40, "chapters"), (B, 20, ""), (A, 60, "paused"), (B, 60, "library-after"), (Y, 60, "add"), (B, 20, ""),
+        (B, 60, ""), (0, 6, "drag"), (0, 6, "drag-slow"), (0, 30, "back"), (B, 60, ""),
         (R, 90, "by-title"), (ZR, 20, "by-title-skip"), (R, 90, "by-author"), (ZR, 90, "by-author-next"), (R, 90, "by-series"), (0, 90, "search"), (0, 40, "search-none"),
     ];
     for (held, frames, name) in list {
         match *name { "search" => app.typed(s, Some("winter".into())), "search-none" => app.typed(s, Some("xylophone".into())), _ => {} }
         for i in 0..*frames {
             let held = if i < 2 { *held } else { 0 };
-            app.frame(s, host, &Input { held, touch: None, battery: 71.0, charging: false, ip: [192, 168, 1, 23] });
+            let touch = match *name { "drag" => Some((560.0 + 20.0 * i as f32, 556.0)), "drag-slow" => Some((660.0 + 40.0 * i as f32, 420.0)), _ => None };
+            app.frame(s, host, &Input { held, touch, battery: 71.0, charging: false, ip: [192, 168, 1, 23] });
             show.load(&app.canvas);
             if i + 1 == *frames && !name.is_empty() {
                 show.draw(&app.canvas);

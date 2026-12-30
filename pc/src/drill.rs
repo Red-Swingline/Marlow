@@ -93,6 +93,45 @@ pub fn drill(host: &Pc) {
     }
     let good: Vec<_> = names.iter().cloned().collect();
     races(host, &good);
+    fingers(host);
+}
+
+/// Drags the car about and asks to go back.
+fn fingers(host: &Pc) {
+    let s = Shared::new();
+    s.online.store(false, Relaxed);
+    while librarian(&s, host) {}
+    let (mut app, mut d, mut feed) = (App::new(host, &s), Deck::default(), Feed::<Pc>::default());
+    let mut frame = |held: u32, touch: Option<(f32, f32)>| {
+        app.frame(&s, host, &Input { held, touch, ..Default::default() });
+        while feed.step(&s, host) {}
+        d.fill(&s, &mut [0; 512]);
+        while feed.step(&s, host) {}
+        s.at.load(Relaxed)
+    };
+    frame(0, None);
+    frame(A, None); // the first book
+    frame(0, None);
+    s.play.store(false, Relaxed);
+    for _ in 0..3 { frame(0, None); }
+    let n = s.now().unwrap();
+    let part = |at: u64| at as f64 / n.length as f64;
+    let start = frame(0, None);
+    // To the middle and let go.
+    for x in [110.0, 300.0, 610.0] { frame(0, Some((x, 556.0))); }
+    assert_eq!(frame(0, Some((610.0, 556.0))), start, "it moved before letting go");
+    let mid = { frame(0, None); frame(0, None) };
+    assert!((part(mid) - 0.5).abs() < 0.001, "{}", part(mid));
+    // From high up the same movement goes a twentieth as far.
+    for t in [(610.0, 556.0), (610.0, 200.0), (810.0, 200.0)] { frame(0, Some(t)); }
+    let slow = { frame(0, None); frame(0, None) };
+    assert!((part(slow) - 0.5 - 10.0 / 1020.0).abs() < 0.001, "{}", part(slow));
+    // Back is to before both, and then to and fro.
+    frame(DOWN, None);
+    assert_eq!(frame(0, None), start);
+    frame(DOWN, None);
+    assert_eq!(frame(0, None), slow);
+    println!("  ok fingers");
 }
 
 /// Opens books and jumps at random while the feeder and the sound thread run,

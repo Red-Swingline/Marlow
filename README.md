@@ -62,7 +62,10 @@ player:
 | X | Screen off; any button wakes it |
 | − | Chapters |
 | Up | About this book |
+| Down | Back to where you were, after a jump |
 | B | Library |
+
+Drag the car to go anywhere in the book; slide your finger up for finer steps.
 
 In the library:
 

@@ -43,6 +43,8 @@ const CELL: f32 = 180.0;
 const PITCH: f32 = 204.0;
 const GRID_X: f32 = 432.0;
 const GRID_Y: f32 = 112.0;
+/// How long the way back is offered after a jump.
+const BACK: u64 = 20_000_000;
 const ROAD: f32 = 556.0;
 const ROAD_X: f32 = 100.0;
 const ROAD_W: f32 = 1020.0;
@@ -130,7 +132,10 @@ pub struct App {
     moved: u64,
     touching: Option<((f32, f32), (f32, f32), bool)>,
     acts: Vec<([f32; 4], Act)>,
+    /// Where on the road the car is held.
     drag: Option<f32>,
+    /// Where the last jump was from, and when it was.
+    back: Option<(u64, u64)>,
     /// The library as it last came, to see when it changes.
     seen: Vec<Arc<Card>>,
     slots: Vec<Slot>,
@@ -156,6 +161,10 @@ fn bytes(n: u64) -> String {
 /// The same book as another kind of file.
 fn twins(a: &Card, b: &Card) -> bool {
     a.title == b.title && a.kind() != b.kind()
+}
+/// A finger higher up moves the car more slowly, for finding an exact place.
+fn fine(y: f32) -> f32 {
+    match ROAD - y { d if d < 90.0 => 1.0, d if d < 220.0 => 0.25, _ => 0.05 }
 }
 /// Steady nonsense from a number, 0 to 1.
 fn dice(n: u32) -> f32 {
@@ -202,6 +211,7 @@ impl App {
             touching: None,
             acts: vec![],
             drag: None,
+            back: None,
             slots: vec![Slot::default(); SLOTS],
             seen: Vec::new(),
             drive: 0.0,
@@ -316,6 +326,7 @@ impl App {
             // A few seconds back, to pick up the thread.
             s.speed.store(p.speed, Relaxed);
             s.open(name, p.at.saturating_sub(5 * p.rate as u64));
+            self.back = None;
             self.open = name.into();
             self.unsaved = true;
             self.save(s);
@@ -333,6 +344,17 @@ impl App {
             }
         }
         (self.screen, self.pick, self.lines, self.scroll) = (to, 0, 0, 0.0);
+    }
+
+    /// Goes somewhere in the book, and remembers where from. Of several jumps
+    /// in a row it is the first that counts.
+    fn jump(&mut self, s: &Shared, to: u64) {
+        let from = self.way_back().unwrap_or(s.at.load(Relaxed));
+        self.back = Some((from, self.now));
+        s.go(to);
+    }
+    fn way_back(&self) -> Option<u64> {
+        self.back.filter(|b| self.now - b.1 < BACK).map(|b| b.0)
     }
 
     fn toggle(&mut self, s: &Shared) {
@@ -419,7 +441,7 @@ impl App {
                         // Back goes to this chapter's start first, like any player.
                         let late = at > n.chapters[i].start + 4 * n.rate as u64;
                         let to = if k == R { i + 1 } else if late { i } else { i.saturating_sub(1) };
-                        if let Some(c) = n.chapters.get(to) { s.go(c.start) }
+                        if let Some(c) = n.chapters.get(to) { self.jump(s, c.start) }
                     },
                     ZL => s.speed.store(speed.saturating_sub(10).max(50), Relaxed),
                     ZR => s.speed.store((speed + 10).min(300), Relaxed),
@@ -430,6 +452,11 @@ impl App {
                         self.pick = s.now().map_or(0, |n| n.chapter_at(s.at.load(Relaxed)));
                     }
                     UP => { let n = self.open.clone(); self.details(&n, Screen::Player) }
+                    DOWN => if let Some(to) = self.way_back() {
+                        // Pressed again, it goes there once more.
+                        self.back = Some((s.at.load(Relaxed), self.now));
+                        s.go(to);
+                    },
                     PLUS => self.quit = true,
                     _ => {}
                 }
@@ -442,7 +469,7 @@ impl App {
                     LEFT => self.pick = self.pick.saturating_sub(8),
                     RIGHT => self.pick = (self.pick + 8).min(n.saturating_sub(1)),
                     A => {
-                        if let Some(c) = now.as_ref().and_then(|n| n.chapters.get(self.pick)) { s.go(c.start) }
+                        if let Some(c) = now.as_ref().and_then(|n| n.chapters.get(self.pick)) { self.jump(s, c.start) }
                         self.go(Screen::Player);
                     }
                     B | MINUS => self.go(Screen::Player),
@@ -557,8 +584,8 @@ impl App {
                 }
             }
             (Some(t), Some((from, last, spent))) => {
-                if self.drag.is_some() {
-                    self.drag = Some(t.0);
+                if let Some(x) = self.drag {
+                    self.drag = Some((x + (t.0 - last.0) * fine(t.1)).clamp(ROAD_X, ROAD_X + ROAD_W));
                 } else if spent || libm::fabsf(t.1 - from.1) > 16.0 {
                     self.slide(last.1 - t.1);
                     self.touching = Some((from, t, true));
@@ -570,7 +597,7 @@ impl App {
                 self.touching = None;
                 if let (Some(x), Some(n)) = (self.drag.take(), s.now()) {
                     let f = ((x - ROAD_X) / ROAD_W).clamp(0.0, 1.0);
-                    s.go(((n.length as f64 * f as f64) as u64).min(n.length - 1));
+                    self.jump(s, ((n.length as f64 * f as f64) as u64).min(n.length - 1));
                 } else if let (false, Some(a)) = (spent, hit(&self.acts, last)) {
                     self.act(s, host, a);
                 }
@@ -1142,6 +1169,34 @@ impl App {
             c.text(Face::Bold, 19.0, cx + 15.0, 395.5, if on { LAMP } else { DIM }, &t);
             self.acts.push(([cx - 5.0, 360.0, w + 10.0, 58.0], Act::Key(key)));
             cx += w + 12.0;
+        }
+        if self.drag.is_some() {
+            // What is under the finger, above it where it can be seen.
+            let name = now.as_ref().filter(|n| n.chapters.len() > 1).map(|n| {
+                let i = n.chapter_at(at);
+                if n.chapters[i].title.is_empty() { format!("Part {}", i + 1) } else { n.chapters[i].title.clone() }
+            });
+            let slow = self.touching.map_or(1.0, |t| fine(t.1 .1));
+            let time = format!("{}{}", clock(at / rate), if slow == 1.0 { "" } else if slow > 0.1 { "  slow" } else { "  very slow" });
+            let name = c.clip(Face::Bold, 24.0, name.as_deref().unwrap_or(""), 420.0);
+            let (h, wide) = (if name.is_empty() { 44.0 } else { 74.0 }, c.width(Face::Bold, 24.0, &name).max(c.width(Face::Bold, 21.0, &time)) + 44.0);
+            let mid = ROAD_X + ROAD_W * f;
+            let bx = (mid - wide / 2.0).clamp(40.0, W - 40.0 - wide);
+            let by = ROAD - 52.0 - h;
+            c.round(bx, by, wide, h, 16.0, LAMP);
+            c.shape(&[(mid - 9.0, by + h - 1.0), (mid + 9.0, by + h - 1.0), (mid, by + h + 9.0)], LAMP);
+            c.text(Face::Bold, 24.0, bx + (wide - c.width(Face::Bold, 24.0, &name)) / 2.0, by + 32.0, NIGHT, &name);
+            c.text(Face::Bold, 21.0, bx + (wide - c.width(Face::Bold, 21.0, &time)) / 2.0, by + h - 15.0, alpha(NIGHT, 0.75), &time);
+        } else if let Some(t) = self.back.filter(|b| self.now - b.1 < BACK) {
+            let left = (BACK - (self.now - t.1)) as f32 / 1e6;
+            let a = (left * 2.0).min(1.0);
+            let t = format!("Back to {}", clock(t.0 / rate));
+            let w = c.width(Face::Bold, 20.0, &t) + 76.0;
+            let bx = (W - w) / 2.0;
+            c.round(bx, ROAD + 24.0, w, 36.0, 18.0, alpha(FAINT, a));
+            c.shape(&[(bx + 20.0, ROAD + 37.0), (bx + 36.0, ROAD + 37.0), (bx + 28.0, ROAD + 48.0)], alpha(LAMP, a));
+            c.text(Face::Bold, 20.0, bx + 50.0, ROAD + 49.0, alpha(INK, a), &t);
+            self.acts.push(([bx - 10.0, ROAD + 36.0, w + 20.0, 46.0], Act::Key(DOWN)));
         }
         c.text(Face::Bold, 22.0, ROAD_X, ROAD + 46.0, INK, &clock(at / rate));
         let t = format!("{} to go", long(len.saturating_sub(at) / rate * 100 / speed));
